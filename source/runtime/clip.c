@@ -139,6 +139,9 @@ const uint8_t *op_decode(const uint8_t *p, FlOp *op)
 
 static Clip *grave;
 
+typedef struct { Clip *owner; float x0, y0, x1, y1; uint8_t st; } SubBox;
+static SubBox sbox[POOL_N];
+
 static Clip *alloc_clip(void)
 {
     for (int n = 0; n < POOL_N; n++) {
@@ -153,6 +156,7 @@ static Clip *alloc_clip(void)
                 c->gen = ++P.gens[i];
             P.pool[i] = c;
             P.pool_hint = i + 1;
+            sbox[i].owner = NULL;
             return c;
         }
     }
@@ -160,8 +164,233 @@ static Clip *alloc_clip(void)
     abort();
 }
 
+/* ------------------------------------------------------------------ bounds
+ * A level's sprites, in their own space: the box around every shape below
+ * them, so the renderer can pass over a whole object off the screen instead of
+ * visiting its parts to find each one off the screen. Kept per clip until
+ * something below it changes (a kid added, removed, moved or replaced); a
+ * change marks the clip and the ones above it stale. Stale clips' parents are
+ * stale too, so the marking stops at the first one already stale. Text, morphs,
+ * buttons and glows have no box here: a sprite holding one is always visited. */
+enum { SB_STALE, SB_BOX, SB_NONE, SB_EMPTY };
+
+void clip_bounds_stale(Clip *c)
+{
+    for (; c; c = c->parent) {
+        SubBox *b = &sbox[c->idx];
+        if (b->owner != c || b->st == SB_STALE)
+            return;
+        b->st = SB_STALE;
+    }
+}
+
+void clip_bounds_reset(void)
+{
+    memset(sbox, 0, sizeof sbox);
+}
+
+static void box_add(float *bx, const FlMatrix *m, float ax, float ay, float bx1, float by1, bool *any)
+{
+    float xs[4], ys[4];
+    mat_apply(m, ax, ay, &xs[0], &ys[0]);
+    mat_apply(m, bx1, ay, &xs[1], &ys[1]);
+    mat_apply(m, ax, by1, &xs[2], &ys[2]);
+    mat_apply(m, bx1, by1, &xs[3], &ys[3]);
+    for (int i = 0; i < 4; i++) {
+        if (!*any) {
+            bx[0] = bx[2] = xs[i];
+            bx[1] = bx[3] = ys[i];
+            *any = true;
+            continue;
+        }
+        if (xs[i] < bx[0]) bx[0] = xs[i];
+        if (xs[i] > bx[2]) bx[2] = xs[i];
+        if (ys[i] < bx[1]) bx[1] = ys[i];
+        if (ys[i] > bx[3]) bx[3] = ys[i];
+    }
+}
+
+/* a sprite's box in its own space (x0, y0, x1, y1): 1 a box, 0 nothing below
+ * it is drawn, -1 no box (always visit it) */
+int clip_sub_bounds(Clip *c, float out[4])
+{
+    SubBox *b = &sbox[c->idx];
+    if (b->owner != c || b->st == SB_STALE) {
+#ifdef KOOPA_HOST
+        extern long g_rc_recomp;
+        g_rc_recomp++;
+#endif
+        float bx[4] = {0, 0, 0, 0};
+        bool any = false, none = false;
+        for (int i = 0; i < c->nkids && !none; i++) {
+            Clip *k = c->kids[i];
+            if (k->fx && g_fx[k->fx].glow && g_fx[k->fx].glow_r > 0) {
+                none = true;
+                break;
+            }
+            if (k->type == DO_SHAPE) {
+                const FlRect *r = &g_shapes[g_chars[k->ch].idx].bounds;
+                box_add(bx, &k->m, r->xmin / 20.0f, r->ymin / 20.0f, r->xmax / 20.0f, r->ymax / 20.0f, &any);
+            } else if (k->type == DO_SPRITE) {
+                float kb[4];
+                int r = clip_sub_bounds(k, kb);
+                if (r < 0)
+                    none = true;
+                else if (r > 0)
+                    box_add(bx, &k->m, kb[0], kb[1], kb[2], kb[3], &any);
+            } else {
+                none = true;   /* text, morph, button */
+            }
+        }
+        b = &sbox[c->idx];
+        b->owner = c;
+        b->st = none ? SB_NONE : any ? SB_BOX : SB_EMPTY;
+        b->x0 = bx[0];
+        b->y0 = bx[1];
+        b->x1 = bx[2];
+        b->y1 = bx[3];
+    }
+    if (b->st == SB_NONE)
+        return -1;
+    if (b->st == SB_EMPTY)
+        return 0;
+    out[0] = b->x0;
+    out[1] = b->y0;
+    out[2] = b->x1;
+    out[3] = b->y1;
+    return 1;
+}
+
+/* ------------------------------------------------------------------ names
+ * A level holds thousands of kids, and scripts look names up on it all the
+ * time (every _x, method or missing variable of a clip asks its kids first).
+ * Clips with many kids get a hash index of their named kids: a multi-map from
+ * the interned name to the kids that have it, the lowest depth winning, as
+ * the first match of a scan would. It is kept by insert, remove and rename. */
+#define KIX_MIN 24
+#define KIX_TOMB ((Clip *)1)
+
+typedef struct {
+    Clip *owner;
+    Clip **slot;
+    int cap, used, tomb;
+} KidIx;
+
+static KidIx *kix[POOL_N];
+
+static inline unsigned kix_hash(const Str *name)
+{
+    return (unsigned)(((uintptr_t)name >> 3) * 2654435761u);
+}
+
+static KidIx *kix_get(Clip *p)
+{
+    KidIx *x = kix[p->idx];
+    return x && x->owner == p ? x : NULL;
+}
+
+static void kix_drop(Clip *p)
+{
+    KidIx *x = kix[p->idx];
+    if (x && x->owner == p) {
+        free(x->slot);
+        free(x);
+        kix[p->idx] = NULL;
+    }
+}
+
+void clip_name_index_reset(void)
+{
+    for (int i = 0; i < POOL_N; i++)
+        if (kix[i]) {
+            free(kix[i]->slot);
+            free(kix[i]);
+            kix[i] = NULL;
+        }
+}
+
+static void kix_put(KidIx *x, Clip *k)
+{
+    unsigned m = (unsigned)x->cap - 1, h = kix_hash(k->name) & m;
+    while (x->slot[h] && x->slot[h] != KIX_TOMB)
+        h = (h + 1) & m;
+    if (x->slot[h] == KIX_TOMB)
+        x->tomb--;
+    x->slot[h] = k;
+    x->used++;
+}
+
+static KidIx *kix_build(Clip *p)
+{
+    kix_drop(p);
+    if (kix[p->idx]) {
+        /* a dead owner's (the slot was reused): free it */
+        free(kix[p->idx]->slot);
+        free(kix[p->idx]);
+        kix[p->idx] = NULL;
+    }
+    int named = 0;
+    for (int i = 0; i < p->nkids; i++)
+        named += p->kids[i]->name != NULL;
+    int cap = 64;
+    while (cap < named * 2 + 16)
+        cap <<= 1;
+    KidIx *x = calloc(1, sizeof *x);
+    x->slot = x ? calloc((size_t)cap, sizeof(Clip *)) : NULL;
+    if (!x || !x->slot) {
+        free(x);
+        return NULL;
+    }
+    x->owner = p;
+    x->cap = cap;
+    for (int i = 0; i < p->nkids; i++)
+        if (p->kids[i]->name)
+            kix_put(x, p->kids[i]);
+    kix[p->idx] = x;
+    return x;
+}
+
+static void kix_add(Clip *p, Clip *k)
+{
+    KidIx *x = kix_get(p);
+    if (!x || !k->name)
+        return;
+    if ((x->used + x->tomb + 1) * 2 > x->cap) {
+        /* k is in p's kids already: the rebuild takes it */
+        kix_build(p);
+        return;
+    }
+    kix_put(x, k);
+}
+
+static void kix_del(Clip *p, Clip *k)
+{
+    KidIx *x = kix_get(p);
+    if (!x || !k->name)
+        return;
+    unsigned m = (unsigned)x->cap - 1, h = kix_hash(k->name) & m;
+    for (int n = 0; n < x->cap && x->slot[h]; n++, h = (h + 1) & m)
+        if (x->slot[h] == k) {
+            x->slot[h] = KIX_TOMB;
+            x->used--;
+            x->tomb++;
+            return;
+        }
+}
+
+void clip_rename(Clip *c, Str *name)
+{
+    if (c->parent)
+        kix_del(c->parent, c);
+    str_onclip(name);
+    c->name = name;
+    if (c->parent)
+        kix_add(c->parent, c);
+}
+
 static void kid_insert(Clip *p, Clip *c)
 {
+    str_onclip(c->name);
     if (p->nkids == p->capkids) {
         p->capkids = p->capkids ? p->capkids * 2 : 8;
         p->kids = realloc(p->kids, sizeof(Clip *) * p->capkids);
@@ -173,13 +402,19 @@ static void kid_insert(Clip *p, Clip *c)
     }
     p->kids[i] = c;
     p->nkids++;
+    if (c->type == DO_SPRITE || c->type == DO_BUTTON)
+        player_note_insert(c);   /* a shape or text is never on the execution list */
     c->parent = p;
+    kix_add(p, c);
+    clip_bounds_stale(p);
 }
 
 static void kid_remove(Clip *p, Clip *c)
 {
     for (int i = 0; i < p->nkids; i++)
         if (p->kids[i] == c) {
+            kix_del(p, c);
+            clip_bounds_stale(p);
             memmove(&p->kids[i], &p->kids[i + 1], sizeof(Clip *) * (p->nkids - i - 1));
             p->nkids--;
             return;
@@ -212,11 +447,37 @@ static Clip *timeline_child_at(Clip *c, int swf_depth)
 
 Clip *clip_child_by_name(Clip *c, Str *name)
 {
-    for (int i = 0; i < c->nkids; i++)
-        if (c->kids[i]->name == name)
-            return c->kids[i];
-    return NULL;
+#ifdef KOOPA_HOST
+    static int off = -1;
+    if (off < 0)
+        off = getenv("KOOPA_NOKIX") != NULL;
+    if (c->nkids < KIX_MIN || off) {
+#else
+    if (c->nkids < KIX_MIN) {
+#endif
+        for (int i = 0; i < c->nkids; i++)
+            if (c->kids[i]->name == name)
+                return c->kids[i];
+        return NULL;
+    }
+    KidIx *x = kix_get(c);
+    if (!x && !(x = kix_build(c))) {
+        for (int i = 0; i < c->nkids; i++)
+            if (c->kids[i]->name == name)
+                return c->kids[i];
+        return NULL;
+    }
+    Clip *best = NULL;
+    unsigned m = (unsigned)x->cap - 1, h = kix_hash(name) & m;
+    for (int n = 0; n < x->cap && x->slot[h]; n++, h = (h + 1) & m) {
+        Clip *k = x->slot[h];
+        if (k != KIX_TOMB && k->name == name && (!best || k->depth < best->depth))
+            best = k;
+    }
+    return best;
 }
+
+static void buttons_del(Clip *c);
 
 void clip_free(Clip *c)
 {
@@ -225,6 +486,9 @@ void clip_free(Clip *c)
         clip_free(c->kids[i]);
     }
     free(c->kids);
+    kix_drop(c);
+    if (c->type == DO_BUTTON)
+        buttons_del(c);
     props_clear(&c->vars);
     if (P.pool[c->idx] == c)
         P.pool[c->idx] = NULL;
@@ -287,6 +551,39 @@ static int do_type(int ch)
     }
 }
 
+/* a sprite was made since the player last cleared this (it may need its load) */
+bool g_sprite_made;
+/* buttons made and not yet freed: with none, the port need not look for any */
+int g_nbuttons;
+Clip **g_live_buttons;
+static int buttons_cap;
+
+static void buttons_add(Clip *c)
+{
+    if (g_nbuttons == buttons_cap) {
+        buttons_cap = buttons_cap ? buttons_cap * 2 : 32;
+        g_live_buttons = realloc(g_live_buttons, buttons_cap * sizeof *g_live_buttons);
+    }
+    g_live_buttons[g_nbuttons++] = c;
+}
+
+static void buttons_del(Clip *c)
+{
+    for (int i = 0; i < g_nbuttons; i++)
+        if (g_live_buttons[i] == c) {
+            g_live_buttons[i] = g_live_buttons[--g_nbuttons];
+            return;
+        }
+}
+
+void buttons_rebuild(void)
+{
+    g_nbuttons = 0;
+    for (int i = 0; i < POOL_N; i++)
+        if (P.pool[i] && P.pool[i]->type == DO_BUTTON)
+            buttons_add(P.pool[i]);
+}
+
 Clip *clip_new(int type, int ch, Clip *parent)
 {
     Clip *c = alloc_clip();
@@ -302,7 +599,10 @@ Clip *clip_new(int type, int ch, Clip *parent)
      * Checked tick by tick against Ruffle, see player.c */
     c->exec_order = ++P.exec_counter;
     c->born = P.frame_counter;
+    if (type == DO_BUTTON)
+        buttons_add(c);
     if (type == DO_SPRITE) {
+        g_sprite_made = true;
         c->spr = &g_sprites[ch ? g_chars[ch].idx : 0];
         c->nframes = c->spr->nframes;
         c->frame = 0;
@@ -344,6 +644,15 @@ static Clip *create_from_op(Clip *p, const FlOp *op, int frame)
     int t = do_type(op->ch);
     if (t < 0)
         return NULL;   /* sounds, fonts: not display objects */
+    /* A depth holds one object. One a script moved here (swapDepths) is not
+     * the timeline's, so a goto's plan leaves it alone, but the timeline
+     * placing a new instance at its depth replaces it, as attachMovie does.
+     * Keeping both left the sequel's `levelplace` twice at its depth after the
+     * airship -> map -> level route, and the next level change swapped the
+     * wrong one: the level came up without the player. */
+    Clip *old = clip_child_at(p, TIMELINE_DEPTH(op->depth));
+    if (old && (old->cflags & CF_DETACHED))
+        clip_remove(old);
     Clip *k = clip_new(t, op->ch, p);
     k->depth = TIMELINE_DEPTH(op->depth);
     k->place_frame = (uint16_t)frame;
@@ -409,6 +718,7 @@ static void apply_move(Clip *k, const FlOp *op)
         k->clipdepth = op->clipdepth;
     if (op->flags & PF_FX)
         k->fx = op->fx;
+    clip_bounds_stale(k->parent);
 }
 
 static void queue_frame_scripts(Clip *c, int frame)
@@ -661,6 +971,7 @@ void clip_goto(Clip *c, int target, bool play)
                 k->clipdepth = e->clipdepth;
             if (e->has_fx)
                 k->fx = e->fx;
+            clip_bounds_stale(k->parent);
         } else {
             memset(&op, 0, sizeof op);
             op.type = OP_PLACE;
@@ -685,6 +996,7 @@ void clip_goto(Clip *c, int target, bool play)
                 nk->ratio = e->ratio;
                 nk->clipdepth = e->clipdepth;
                 nk->fx = e->fx;
+                clip_bounds_stale(c);
             }
         }
     }
@@ -751,8 +1063,10 @@ static Clip *place_dynamic(Clip *p, int ch, Str *name, int32_t depth, Obj *init)
     k->name = name && name->len ? name : NULL;
     kid_insert(p, k);
     if (init)
-        for (int i = 0; i < init->props.n; i++)
+        for (int i = 0; i < init->props.n; i++) {
+            str_onclip(init->props.p[i].name);
             props_set(&k->vars, init->props.p[i].name, init->props.p[i].v);
+        }
     if (t == DO_SPRITE) {
         player_clip_made(k);
         sprite_start(k);
@@ -801,6 +1115,7 @@ Clip *clip_duplicate(Clip *c, Str *name, int32_t depth, Obj *init)
     k->cx = c->cx;
     k->visible = c->visible;
     k->fx = c->fx;
+    clip_bounds_stale(k->parent);
     k->script_moved = c->script_moved;
     k->xscale = c->xscale;
     k->yscale = c->yscale;
@@ -1110,6 +1425,7 @@ static void rebuild_matrix(Clip *c)
     c->m.b = (float)(xs * sin(r));
     c->m.c = (float)(-ys * sin(r));
     c->m.d = (float)(ys * cos(r));
+    clip_bounds_stale(c->parent);
 }
 
 Str *clip_target_path(Clip *c)
@@ -1196,14 +1512,14 @@ void clip_set_prop(Clip *c, int prop, Value v)
 {
     double n = to_num(v);
     switch (prop) {
-    case 0: if (!isnan(n)) { c->m.tx = (float)n; c->script_moved = true; } break;
-    case 1: if (!isnan(n)) { c->m.ty = (float)n; c->script_moved = true; } break;
+    case 0: if (!isnan(n)) { c->m.tx = (float)n; c->script_moved = true; clip_bounds_stale(c->parent); } break;
+    case 1: if (!isnan(n)) { c->m.ty = (float)n; c->script_moved = true; clip_bounds_stale(c->parent); } break;
     case 2: if (!isnan(n)) { cache_transform(c); c->xscale = n; rebuild_matrix(c); c->script_moved = true; } break;
     case 3: if (!isnan(n)) { cache_transform(c); c->yscale = n; rebuild_matrix(c); c->script_moved = true; } break;
     case 6: if (!isnan(n)) c->cx.mul[3] = (int16_t)(n * 256.0 / 100.0); break;
     case 7: c->visible = to_bool(v); break;
     case 10: if (!isnan(n)) { cache_transform(c); c->rotation = fmod(n, 360.0); if (c->rotation > 180) c->rotation -= 360; if (c->rotation < -180) c->rotation += 360; rebuild_matrix(c); c->script_moved = true; } break;
-    case 13: c->name = str_c(to_str(v)->s); break;
+    case 13: clip_rename(c, str_c(to_str(v)->s)); break;
     case 8:
     case 9: {
         float x0, y0, x1, y1;

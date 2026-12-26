@@ -30,6 +30,9 @@ extern int g_nperm;
 #define VERSION 1
 #define MAX_OBJS 1000000
 
+/* the host can load a 3DS state, to debug it (its Clip is larger, nothing else) */
+bool g_state_any_build;
+
 static uint32_t build_sig(void)
 {
     uint32_t h = 2166136261u;
@@ -420,22 +423,41 @@ typedef struct {
     Props props;
 } Pending;
 
+const char *g_state_error = "";
+
 bool state_load(const char *name, int32_t *extra0, int32_t *extra1)
 {
-    size_t cap = 16u << 20, len = 0;
-    char *buf = malloc(cap);
-    if (!buf || !plat_save_read(name, buf, cap, &len) || len == cap) {
+    /* the buffer is the file's size: a fixed 16 MB one could not be had
+     * in a big level on an Old 3DS (1400+ clips loaded), and every load
+     * there failed before reading anything */
+    size_t cap = plat_save_size(name), len = 0;
+    if (!cap) {
+        plat_log("state %s: no file", name);
+        g_state_error = "No saved state found";
+        return false;
+    }
+    char *buf = malloc(cap + 1);
+    if (!buf) {
+        plat_log("state %s: no memory for its %u KB", name, (unsigned)(cap >> 10));
+        g_state_error = "Not enough memory to load the state";
+        return false;
+    }
+    if (!plat_save_read(name, buf, cap + 1, &len) || len != cap) {
+        plat_log("state %s: read %u of %u bytes", name, (unsigned)len, (unsigned)cap);
+        g_state_error = "Could not read the state file";
         free(buf);
         return false;
     }
     Rd r = {(const uint8_t *)buf, len, 0, false};
     if (get32(&r) != MAGIC || get32(&r) != VERSION) {
         plat_log("state %s: not a state of this version", name);
+        g_state_error = "This state is from an older version";
         free(buf);
         return false;
     }
-    if (get32(&r) != build_sig()) {
+    if (get32(&r) != build_sig() && !g_state_any_build) {
         plat_log("state %s: made by another build", name);
+        g_state_error = "This state is from an older version";
         free(buf);
         return false;
     }
@@ -647,6 +669,7 @@ bool state_load(const char *name, int32_t *extra0, int32_t *extra1)
     free(buf);
     if (r.bad) {
         plat_log("state %s is damaged: not loaded", name);
+        g_state_error = "This state is damaged: not loaded";
         free_unlinked(pool);
         for (uint32_t i = 0; i < nobj; i++)
             props_clear(&pend[i].props);
@@ -682,9 +705,20 @@ bool state_load(const char *name, int32_t *extra0, int32_t *extra1)
         props_clear(&o->props);
         o->props = pend[i].props;
     }
+    clip_name_index_reset();
     memcpy(P.pool, pool, sizeof pool);
     memcpy(P.gens, gens, sizeof gens);
+    buttons_rebuild();
+    clip_bounds_reset();
+    /* the names the loaded clips hold, as their variables and instance names */
+    for (int i = 0; i < POOL_N; i++)
+        if (pool[i]) {
+            str_onclip(pool[i]->name);
+            for (int j = 0; j < pool[i]->vars.n; j++)
+                str_onclip(pool[i]->vars.p[j].name);
+        }
     P.root = pool[root_idx];
+    g_exec_dirty = true;
     P.pool_hint = pool_hint;
     P.exec_counter = exec_counter;
     P.frame_counter = frame_counter;

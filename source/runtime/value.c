@@ -62,6 +62,7 @@ Str *str_intern(const char *s, size_t n)
     e->mark = 0;
     e->bid = -1;
     e->pid = prop_of(s, n);
+    e->onclip = 0;
     e->next = *b;
     *b = e;
     str_live++;
@@ -165,7 +166,7 @@ static double str_to_num(Str *s)
     return d;
 }
 
-double to_num(Value v)
+double to_num_slow(Value v)
 {
     switch (v.t) {
     case V_UNDEF:
@@ -179,7 +180,7 @@ double to_num(Value v)
         return str_to_num(v.u.s);
     case V_OBJ:
         if (v.u.o->kind == OBJ_BOXED)
-            return to_num(v.u.o->u.boxed);
+            return to_num_slow(v.u.o->u.boxed);
         return NAN;
     default:
         return NAN;

@@ -16,6 +16,10 @@
 #include <stdlib.h>
 #include <string.h>
 
+#ifdef __3DS__
+#include <3ds/types.h>
+#include <3ds/svc.h>
+#endif
 #include "flash.h"
 
 Player P;
@@ -64,6 +68,15 @@ void player_run_queue(void)
             vm_run(it.script, c);
         else {
             g_gc_locked = true;
+#ifdef __3DS__
+            extern bool g_sprof_on;
+            if (g_sprof_on) {
+                extern void sprof_add(int idx, uint32_t t);
+                u64 a = svcGetSystemTick();
+                vm_call(it.fn, v_clip(c), 0, NULL);
+                sprof_add(g_nscripts, (uint32_t)(svcGetSystemTick() - a));
+            } else
+#endif
             vm_call(it.fn, v_clip(c), 0, NULL);
             g_gc_locked = false;
         }
@@ -98,7 +111,7 @@ static void queue_events(Clip *c, int mask)
 /* a handler a script set on the clip (onEnterFrame = function...) */
 static void queue_handler(Clip *c, Str *name)
 {
-    if (!c->vars.n)
+    if (!c->vars.n || !name->onclip)
         return;
     Value *v = props_get(&c->vars, name);
     if (v && v->t == V_OBJ && (v->u.o->kind == OBJ_FUNC || v->u.o->kind == OBJ_NATIVE))
@@ -150,29 +163,225 @@ static void collect(Clip *c, bool only_new)
             collect(c->kids[i], only_new);
 }
 
-static int newest_first(const void *a, const void *b)
-{
-    uint32_t x = ((const ExecEnt *)a)->order, y = ((const ExecEnt *)b)->order;
-    return x < y ? 1 : x > y ? -1 : 0;
-}
-
 static ExecEnt *snap;
 static int snap_cap;
 
-static void run_pass(bool only_new)
+/* newest first (orders are unique): an LSD radix sort on the inverted order,
+ * three passes of 11 bits, from exec_list into snap. On the 3DS qsort's
+ * comparison calls cost more than many sprites' scripts. */
+static void sort_newest_first(int n)
+{
+    static uint32_t count[2048];
+    ExecEnt *src = exec_list, *dst = snap;
+    for (int pass = 0; pass < 3; pass++) {
+        int sh = pass * 11;
+        memset(count, 0, sizeof count);
+        for (int i = 0; i < n; i++)
+            count[(~src[i].order >> sh) & 2047]++;
+        uint32_t sum = 0;
+        for (int k = 0; k < 2048; k++) {
+            uint32_t c = count[k];
+            count[k] = sum;
+            sum += c;
+        }
+        for (int i = 0; i < n; i++)
+            dst[count[(~src[i].order >> sh) & 2047]++] = src[i];
+        ExecEnt *t = src;
+        src = dst;
+        dst = t;
+    }
+    /* three passes: exec_list -> snap -> exec_list -> snap */
+}
+
+/* The full pass's list, sorted, is kept from tick to tick instead of walking
+ * the whole tree and sorting it each time (a third of a level's tick on the
+ * 3DS). Removing a clip needs no change: clip_remove marks its subtree dead
+ * and the passes skip dead handles. Putting a sprite or button in the tree
+ * (kid_insert) notes it in `pending`; the next full pass collects those
+ * subtrees and merges them in. A sprite that has not run yet is always under a
+ * pending insert, so the passes for new sprites look only there. A state load
+ * or a new root sets g_exec_dirty: the list is then built from the tree. */
+bool g_exec_dirty = true;
+static ExecEnt *cached, *merged;
+static int cached_n, cached_cap;
+static Value *pending;
+static int pending_n, pending_cap;
+
+void player_note_insert(Clip *c)
+{
+    if (g_exec_dirty)
+        return;
+    if (pending_n == pending_cap) {
+        if (pending_cap >= 65536) {
+            g_exec_dirty = true;
+            pending_n = 0;
+            return;
+        }
+        pending_cap = pending_cap ? pending_cap * 2 : 256;
+        pending = realloc(pending, sizeof *pending * pending_cap);
+    }
+    pending[pending_n++] = v_clip(c);
+}
+
+/* in the display tree, where collect(P.root) would find it */
+static bool in_tree(Clip *c)
+{
+    if (!c->alive)
+        return false;
+    for (Clip *p = c->parent; p; c = p, p = p->parent) {
+        if (!p->alive || (p->type != DO_SPRITE && p->type != DO_BUTTON))
+            return false;
+    }
+    return c == P.root;
+}
+
+/* the pending subtrees' sprites into exec_list, sorted into snap; a subtree
+ * noted twice, or under another, is dropped as a duplicate (orders are unique) */
+static int collect_pending(bool only_new)
 {
     exec_n = 0;
-    collect(P.root, only_new);
-    qsort(exec_list, exec_n, sizeof *exec_list, newest_first);
-    /* run by handle: a sprite's actions can remove others */
+    for (int i = 0; i < pending_n; i++) {
+        Clip *c = to_clip(pending[i]);
+        if (c && in_tree(c))
+            collect(c, only_new);
+    }
     int n = exec_n;
     if (n > snap_cap) {
         snap_cap = n;
         snap = realloc(snap, sizeof *snap * snap_cap);
     }
-    memcpy(snap, exec_list, sizeof *snap * n);
+    sort_newest_first(n);
+    int k = 0;
+    for (int i = 0; i < n; i++)
+        if (!k || snap[k - 1].order != snap[i].order)
+            snap[k++] = snap[i];
+    return k;
+}
+
+static void cache_reserve(int n)
+{
+    if (n > cached_cap) {
+        cached_cap = n + n / 2;
+        cached = realloc(cached, sizeof *cached * cached_cap);
+        merged = realloc(merged, sizeof *merged * cached_cap);
+    }
+}
+
+static void exec_refresh(void)
+{
+    if (g_exec_dirty) {
+        g_exec_dirty = false;
+        pending_n = 0;
+        exec_n = 0;
+        collect(P.root, false);
+        int n = exec_n;
+        if (n > snap_cap) {
+            snap_cap = n;
+            snap = realloc(snap, sizeof *snap * snap_cap);
+        }
+        sort_newest_first(n);
+        cache_reserve(n);
+        memcpy(cached, snap, sizeof *snap * n);
+        cached_n = n;
+        return;
+    }
+    if (!pending_n)
+        return;
+    int m = collect_pending(false);
+    pending_n = 0;
+    cache_reserve(cached_n + m);
+    /* merge, newest first, dropping the dead and the duplicates */
+    int i = 0, j = 0, k = 0;
+    while (i < cached_n || j < m) {
+        ExecEnt e;
+        if (j >= m || (i < cached_n && cached[i].order > snap[j].order))
+            e = cached[i++];
+        else
+            e = snap[j++];
+        if (k && merged[k - 1].order == e.order)
+            continue;
+        if (!to_clip(e.h))
+            continue;
+        merged[k++] = e;
+    }
+    ExecEnt *t = cached;
+    cached = merged;
+    merged = t;
+    cached_n = k;
+}
+
+static void run_pass(bool only_new)
+{
+#ifdef KOOPA_HOST
+    static int nocache = -1;
+    if (nocache < 0)
+        nocache = getenv("KOOPA_NOEXECCACHE") != NULL;
+    if (nocache)
+        g_exec_dirty = true;
+#endif
+    g_sprite_made = false;
+    ExecEnt *list;
+    int n;
+    if (!only_new) {
+        exec_refresh();
+        list = cached;
+        n = cached_n;
+#ifdef KOOPA_HOST
+        static int check = -1;
+        if (check < 0)
+            check = getenv("KOOPA_EXECCHECK") != NULL;
+        if (check) {
+            exec_n = 0;
+            collect(P.root, false);
+            int fn = exec_n;
+            if (fn > snap_cap) {
+                snap_cap = fn;
+                snap = realloc(snap, sizeof *snap * snap_cap);
+            }
+            sort_newest_first(fn);
+            int i = 0, j = 0, bad = 0;
+            for (;;) {
+                while (i < n && !to_clip(list[i].h))
+                    i++;
+                if (i >= n || j >= fn) {
+                    bad = (i < n) != (j < fn);
+                    break;
+                }
+                if (list[i].order != snap[j].order || list[i].h.u.c.idx != snap[j].h.u.c.idx) {
+                    bad = 1;
+                    break;
+                }
+                i++, j++;
+            }
+            static unsigned checked, fails;
+            checked++;
+            if (bad && fails++ < 5)
+                fprintf(stderr, "EXECCHECK mismatch f%u at %d/%d\n", (unsigned)P.frame_counter, i, j);
+            if (checked % 500 == 0)
+                fprintf(stderr, "EXECCHECK %u passes, %u bad\n", checked, fails);
+        }
+#endif
+    } else if (g_exec_dirty) {
+        exec_n = 0;
+        collect(P.root, true);
+        n = exec_n;
+        if (n > snap_cap) {
+            snap_cap = n;
+            snap = realloc(snap, sizeof *snap * snap_cap);
+        }
+        sort_newest_first(n);
+        list = snap;
+    } else {
+        n = collect_pending(true);
+        list = snap;
+    }
+#ifdef KOOPA_HOST
+    if (getenv("KOOPA_PASSES"))
+        fprintf(stderr, "pass f%u %s n %d\n", (unsigned)P.frame_counter, only_new ? "new" : "all", n);
+#endif
+    /* run by handle: a sprite's actions can remove others */
     for (int i = 0; i < n; i++) {
-        Clip *c = to_clip(snap[i].h);
+        Clip *c = to_clip(list[i].h);
         if (c && (!only_new || !c->loaded))
             run_sprite(c);
     }
@@ -189,12 +398,25 @@ static bool any_new(Clip *c)
     return false;
 }
 
+static bool any_new_pending(void)
+{
+    if (g_exec_dirty)
+        return any_new(P.root);
+    for (int i = 0; i < pending_n; i++) {
+        Clip *c = to_clip(pending[i]);
+        if (c && in_tree(c) && any_new(c))
+            return true;
+    }
+    return false;
+}
+
 static void visit_all(void)
 {
     run_pass(false);
     /* sprites made during the pass (placed by a frame advance) get their load
      * event in this tick too */
-    for (int guard = 0; guard < 32 && any_new(P.root); guard++)
+    /* every sprite the pass found has run: only one made since can be new */
+    for (int guard = 0; guard < 32 && g_sprite_made && any_new_pending(); guard++)
         run_pass(true);
 }
 
@@ -372,6 +594,7 @@ void player_init(void)
     P.frame_counter = 1;
     P.ms = 0;
     P.root = clip_new(DO_SPRITE, 0, NULL);
+    g_exec_dirty = true;
     P.root->frame = 1;
     P.root->loaded = true;
     /* frame 1 of the root */

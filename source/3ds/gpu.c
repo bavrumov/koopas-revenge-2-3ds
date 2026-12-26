@@ -11,6 +11,7 @@
  * equals the nesting level, and popping replays the mask to decrement it. */
 #include <3ds.h>
 #include <citro3d.h>
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -50,6 +51,7 @@ static TexEnt *texes;
 static C3D_Tex white;
 static unsigned tex_bytes;
 static uint32_t frame_no;
+static u64 last_end;          /* when the last frame was handed to the GPU */
 static FlMatrix view;
 static C3D_Tex *cur_tex;
 static uint32_t cur_add;
@@ -98,6 +100,17 @@ static inline unsigned morton(unsigned x, unsigned y)
 
 /* what uploads cost this frame: bytes, and ticks spent inflating and swizzling */
 static unsigned up_bytes;
+static char up_names[96];      /* the first images uploaded this frame */
+static int up_nlen;
+
+const char *gpu_upload_names(void)
+{
+    static char out[100];
+    if (!up_nlen)
+        return "";
+    snprintf(out, sizeof out, "%s)", up_names);
+    return out;
+}
 static u64 up_inflate, up_swizzle;
 
 void gpu_upload_stats(unsigned *bytes, unsigned *inflate_ms, unsigned *swizzle_ms)
@@ -231,6 +244,9 @@ static C3D_Tex *load_tex(int img, int cmat, TexEnt *t)
     C3D_TexFlush(&t->tex);
     up_swizzle += svcGetSystemTick() - t1;
     up_bytes += bytes;
+    if (up_nlen < (int)sizeof up_names - 24)
+        up_nlen += snprintf(up_names + up_nlen, sizeof up_names - up_nlen, "%s img %d%s", up_nlen ? "," : " (", img,
+                            cmat >= 0 ? "c" : "");
     C3D_TexSetFilter(&t->tex, GPU_LINEAR, GPU_LINEAR);
     C3D_TexSetWrap(&t->tex, GPU_CLAMP_TO_EDGE, GPU_CLAMP_TO_EDGE);
     t->loaded = true;
@@ -373,15 +389,29 @@ static void flush(void)
 
 void gpu_begin_frame(void)
 {
+    if (up_nlen) {
+        up_nlen = 0;
+        up_names[0] = 0;
+    }
     frame_no++;
     vcount = vstart = 0;
-    C3D_FrameBegin(C3D_FRAME_SYNCDRAW);
+    /* No C3D_FRAME_SYNCDRAW: it waits for the next screen refresh every
+     * frame, whatever the time. The main loop already paces the movie's
+     * 30 fps on the refresh, so that wait came after the scripts, on top
+     * of them: a frame of 24 ms of scripts and 9 of drawing waited ~9 ms
+     * more and took 50 ms (20 fps). Without it, it takes 33-36.
+     * The one wait kept: a frame begun less than a refresh after the last
+     * one ended would draw into the picture still waiting to be shown. */
+    if (svcGetSystemTick() - last_end < SYSCLOCK_ARM11 / 60)
+        gspWaitForVBlank();
+    C3D_FrameBegin(0);
 }
 
 void gpu_end_frame(void)
 {
     flush();
     C3D_FrameEnd(0);
+    last_end = svcGetSystemTick();
 }
 
 void gpu_set_view(const FlMatrix *v)
@@ -429,13 +459,28 @@ static void quad(C3D_Tex *tex, uint32_t add, const float xs[4], const float ys[4
     vcount += 6;
 }
 
+bool g_gpu_dry;   /* timing the renderer's walk alone: draw nothing */
+
 void plat_draw_image(int img, float u0, float v0, float u1, float v1, const FlMatrix *m, const FlCxform *cx)
 {
-    C3D_Tex *tex = get_tex(img);
-    if (!tex)
+    if (g_gpu_dry)
         return;
     FlMatrix M;
     mat_mul(m, &view, &M);
+    /* Tiles that meet edge to edge (an inset edge: gen.py copied its pixels
+     * into the border, or a cut inside one big image): the PICA fills a pixel
+     * whose centre lies on a shared edge for neither quad, so while scrolling
+     * the sky flickered through as lines. Each such edge reaches half a pixel
+     * further, into the copied pixels: neighbours overlap instead. */
+    const FlImage *im = &g_images[img];
+    if (im->in_l | im->in_t | im->in_r | im->in_b) {
+        float su = sqrtf(M.a * M.a + M.b * M.b), sv = sqrtf(M.c * M.c + M.d * M.d);
+        float eu = su > 1e-6f ? 0.5f / su : 0, ev = sv > 1e-6f ? 0.5f / sv : 0;
+        if (im->in_l && u0 == im->in_l) u0 -= fminf(eu, im->in_l - 0.25f);
+        if (im->in_t && v0 == im->in_t) v0 -= fminf(ev, im->in_t - 0.25f);
+        if (im->in_r && u1 == im->w - im->in_r) u1 += fminf(eu, im->in_r - 0.25f);
+        if (im->in_b && v1 == im->h - im->in_b) v1 += fminf(ev, im->in_b - 0.25f);
+    }
     float xs[4], ys[4];
     mat_apply(&M, u0, v0, &xs[0], &ys[0]);
     mat_apply(&M, u1, v0, &xs[1], &ys[1]);
@@ -450,6 +495,10 @@ void plat_draw_image(int img, float u0, float v0, float u1, float v1, const FlMa
         if (ys[i] > maxy) maxy = ys[i];
     }
     if (maxx < 0 || minx > screen_w || maxy < 0 || miny > 240)
+        return;
+    /* only now the texture: what is off screen is never uploaded */
+    C3D_Tex *tex = get_tex(img);
+    if (!tex)
         return;
     const TexEnt *t = &texes[img];
     if (cur_cmat >= 0)

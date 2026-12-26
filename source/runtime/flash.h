@@ -237,9 +237,12 @@ typedef struct Str {
     uint8_t perm, mark;
     int16_t bid;        /* builtin name id (B_*), -1 none */
     int8_t pid;         /* display property index, -1 none */
+    uint8_t onclip;     /* once a clip variable or a child's instance name: until then a
+                         * clip lookup of it cannot find a variable or a child */
     char s[];
 } Str;
 
+static inline void str_onclip(struct Str *s) { if (s) s->onclip = 1; }
 Str *str_intern(const char *s, size_t len);   /* collectable */
 Str *str_c(const char *s);                     /* permanent */
 extern Str **g_str;     /* g_strings, interned */
@@ -270,7 +273,8 @@ static inline Value v_str(Str *s) { Value v; v.t = V_STR; v.u.s = s; return v; }
 Value v_clip(Clip *c);
 Value v_obj(Obj *o);
 
-double to_num(Value v);
+double to_num_slow(Value v);
+static inline double to_num(Value v) { return v.t == V_NUM ? v.u.n : to_num_slow(v); }
 Str *to_str(Value v);
 bool to_bool(Value v);
 int32_t to_int32(Value v);
@@ -343,43 +347,50 @@ enum { DO_SPRITE, DO_SHAPE, DO_MORPH, DO_BUTTON, DO_TEXT };
 enum { CF_DYNAMIC = 1, CF_DETACHED = 2 };
 
 struct Clip {
+    /* Laid out for the 3DS's 32-byte cache lines: what every tick's walks over
+     * all clips read (the execution list, the frame advance, the renderer) is
+     * in the first two lines; the cold rest after. The size is what it was
+     * before the reordering, so savestates are unchanged. */
     uint8_t type;       /* DO_* */
     bool alive;
+    bool visible;
+    bool loaded;        /* load event dispatched */
+    bool playing;
+    uint8_t fx;
+    uint8_t cflags;     /* CF_* */
+    uint8_t bstate;     /* buttons: 0 up, 1 over, 2 down */
     uint16_t gen;       /* pool generation, for Value references */
     uint16_t idx;
     uint16_t ch;        /* character id (0 = root) */
+    uint16_t ev_mask;   /* events it has */
+    Clip **kids;        /* sorted by depth */
+    int nkids;
+    uint32_t exec_order;
+    uint32_t born;      /* tick it was made in: it starts advancing on the next */
+    /* line 2 */
+    int frame;          /* 1-based current frame */
+    int nframes;
+    Props vars;
+    Clip *parent;
+    /* line 3 */
+    FlMatrix m;
+    FlCxform cx;
+    /* cold */
+    const FlSprite *spr;
+    Str *name;
     int32_t depth;
+    int capkids;
     uint16_t clipdepth; /* SWF depth this mask reaches, 0 = not a mask */
     uint16_t ratio;
     uint16_t place_frame;   /* the parent frame whose PlaceObject made it */
-    uint8_t fx;
-    uint8_t cflags;     /* CF_* */
-    Str *name;
-    Clip *parent;
-    Clip **kids;        /* sorted by depth */
-    int nkids, capkids;
-    FlMatrix m;
-    FlCxform cx;
-    bool visible;
-    bool script_moved;  /* _x etc. set by a script: the timeline no longer moves it */
-    double xscale, yscale, rotation;   /* cached, as Flash keeps them */
-    bool have_cached;
-    /* sprites */
-    int frame;          /* 1-based current frame */
-    int nframes;
-    const FlSprite *spr;
-    bool playing;
-    bool loaded;        /* load event dispatched */
-    uint32_t born;      /* tick it was made in: it starts advancing on the next */
-    Props vars;
     uint16_t ev_first, ev_count;
-    uint16_t ev_mask;   /* events it has */
-    /* buttons */
-    uint8_t bstate;     /* 0 up, 1 over, 2 down */
+    bool script_moved;  /* _x etc. set by a script: the timeline no longer moves it */
+    bool have_cached;
     /* text */
     Str *text;
-    uint32_t exec_order;
     Clip *grave_next;   /* removed clips wait here until the tick ends */
+    double xscale, yscale, rotation;   /* cached, as Flash keeps them */
+    uint8_t keep_size_[8];  /* the 3DS size stays 176 (savestates check it) */
 };
 
 Clip *clip_new(int type, int ch, Clip *parent);
@@ -387,6 +398,19 @@ void clip_free(Clip *c);
 void clip_remove(Clip *c);        /* take it off the display list (freed at the end of the tick) */
 void clip_reap(void);             /* free the removed clips */
 Clip *clip_child_by_name(Clip *c, Str *name);
+void clip_rename(Clip *c, Str *name);
+extern bool g_sprite_made;
+extern int g_nbuttons;
+/* the live buttons (g_nbuttons of them), in no order */
+extern bool g_exec_dirty;     /* player.c rebuilds its execution list from the tree */
+void player_note_insert(Clip *c);   /* a sprite or button was put in the tree */
+extern Clip **g_live_buttons;
+void buttons_rebuild(void);
+/* sprites' boxes for the renderer (clip.c) */
+void clip_bounds_stale(Clip *c);
+void clip_bounds_reset(void);
+int clip_sub_bounds(Clip *c, float out[4]);
+void clip_name_index_reset(void);
 Clip *clip_child_at(Clip *c, int32_t depth);
 void clip_goto(Clip *c, int frame, bool play);
 void clip_goto_first(Clip *c);
@@ -457,6 +481,8 @@ void player_gc_roots(void (*mark)(Value));
  * (the 3DS: which music plays). */
 bool state_save(const char *name, int32_t extra0, int32_t extra1);
 bool state_load(const char *name, int32_t *extra0, int32_t *extra1);
+/* why the last state_load failed, for the player */
+extern const char *g_state_error;
 void player_mouse(float x, float y, bool down);
 void player_stop_sounds(void);
 Clip *player_pick(void);
@@ -501,6 +527,33 @@ bool vm_pop_bool(Vm *vm);
 void vm_GetVariable(Vm *vm);
 void vm_SetVariable(Vm *vm);
 void vm_GetMember(Vm *vm);
+void vm_getvar_s(Vm *vm, int s);
+void vm_getmem_s(Vm *vm, int s);
+void vm_getmem_rs(Vm *vm, int r, int s);
+void vm_callmethod_s(Vm *vm, int s);
+void vm_callfunc_s(Vm *vm, int s);
+/* more fused sequences (tools/gen.py peephole) */
+void vm_callmethod_ngs(Vm *vm, int n, int a, int s);
+void vm_callfunc_ns(Vm *vm, int n, int s);
+void vm_getvm_ss(Vm *vm, int a, int b);
+void vm_getmem_ss(Vm *vm, int a, int b);
+bool vm_and_b(Vm *vm);
+bool vm_or_b(Vm *vm);
+bool vm_Less2_b(Vm *vm);
+bool vm_Greater_b(Vm *vm);
+bool vm_Equals2_b(Vm *vm);
+bool vm_StrictEquals_b(Vm *vm);
+void vm_Less2_n(Vm *vm, double k);
+void vm_Greater_n(Vm *vm, double k);
+void vm_Equals2_n(Vm *vm, double k);
+void vm_StrictEquals_n(Vm *vm, double k);
+bool vm_Less2_nb(Vm *vm, double k);
+bool vm_Greater_nb(Vm *vm, double k);
+bool vm_Equals2_nb(Vm *vm, double k);
+bool vm_StrictEquals_nb(Vm *vm, double k);
+void vm_Add2_n(Vm *vm, double k);
+void vm_Subtract_n(Vm *vm, double k);
+void vm_Multiply_n(Vm *vm, double k);
 void vm_SetMember(Vm *vm);
 void vm_CallMethod(Vm *vm);
 void vm_CallFunction(Vm *vm);
@@ -600,8 +653,45 @@ Value native_fn(int id);
 void plat_log(const char *fmt, ...);
 void plat_sound_start(int ch, const FlSoundStart *st);
 void plat_sound_stop_all(void);
+extern bool g_state_any_build;
 bool plat_save_read(const char *name, char *buf, size_t cap, size_t *len);
+size_t plat_save_size(const char *name);
 void plat_save_write(const char *name, const char *buf, size_t len);
 uint32_t plat_ms(void);
+
+
+/* The generated scripts call these simplest ops hundreds of thousands of
+ * times (vm_push_str alone ~100k sites). Inlining them there was tried and is
+ * off: scripts.c grew by 8 MB and the 3DS ran the airship's ticks ~20% slower
+ * (its instruction cache), so the calls stay calls. KOOPA_VM_INLINE turns it on. */
+#if defined(KOOPA_VM_INLINE) && !defined(VM_IMPL)
+static inline void vmi_push(Vm *vm, Value v)
+{
+    if (vm->sp < VM_STACK)
+        vm->stack[vm->sp++] = v;
+}
+static inline Value vmi_pop(Vm *vm)
+{
+    if (vm->sp == 0)
+        return v_undef();
+    return vm->stack[--vm->sp];
+}
+static inline bool vmi_truth(Value v)
+{
+    if (v.t == V_BOOL)
+        return v.u.b;
+    return to_bool(v);
+}
+#define vm_push_num(vm, n) vmi_push((vm), v_num(n))
+#define vm_push_str(vm, s) vmi_push((vm), v_str(g_str[(s)]))
+#define vm_push_bool(vm, b) vmi_push((vm), v_bool(b))
+#define vm_push_undef(vm) vmi_push((vm), v_undef())
+#define vm_push_null(vm) vmi_push((vm), v_null())
+#define vm_push_reg(vm, r) vmi_push((vm), (r) < 8 ? (vm)->regs[(r)] : v_undef())
+#define vm_pop_bool(vm) vmi_truth(vmi_pop(vm))
+#define vm_Pop(vm) ((void)vmi_pop(vm))
+#define vm_Not(vm) vmi_push((vm), v_bool(!vmi_truth(vmi_pop(vm))))
+#define vm_PushDuplicate(vm) vmi_push((vm), (vm)->sp ? (vm)->stack[(vm)->sp - 1] : v_undef())
+#endif
 
 #endif

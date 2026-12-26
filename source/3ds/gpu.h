@@ -20,6 +20,8 @@ void gpu_stats(int *ntex, unsigned *bytes);
 void gpu_trim(void);
 /* bytes uploaded since the last call, and the time spent (resets) */
 void gpu_upload_stats(unsigned *bytes, unsigned *inflate_ms, unsigned *swizzle_ms);
+const char *gpu_upload_names(void);
+extern bool g_gpu_dry;   /* " (img 12,img 40" ... for the log, or "" */
 void gpu_bench(void);
 
 #endif

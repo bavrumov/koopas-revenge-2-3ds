@@ -201,16 +201,26 @@ bool port_level_open(int i)
     return f > 0;
 }
 
+static bool any_button(void);
+
 void port_state(GameState *gs)
 {
     memset(gs, 0, sizeof *gs);
     gs->label = root_label(&gs->root_frame);
     gs->level_name = "";
     gs->world = "";
-    {
+    gs->nbuttons = any_button();   /* only whether there are any is wanted */
+#ifdef KOOPA_HOST
+    if (getenv("KOOPA_BTNCHECK")) {
         float xy[128];
-        gs->nbuttons = port_buttons(xy, 64);
+        int n = port_buttons(xy, 64);
+        if ((n > 0) != gs->nbuttons)
+            fprintf(stderr, "BTNCHECK MISMATCH f%lu: walk %d, list %d\n", (unsigned long)P.frame_counter, n, gs->nbuttons);
+        static int seen;
+        if (n > 0 && !seen++)
+            fprintf(stderr, "BTNCHECK buttons on stage at f%lu\n", (unsigned long)P.frame_counter);
     }
+#endif
     Clip *r = P.root;
     gs->lives = var_int(r, "lives", 0);
     gs->coins = var_int(r, "coins", 0);
@@ -246,24 +256,102 @@ void port_draw_under(void)
     render_clip(b, &right);
 }
 
-/* Jump the root timeline to a label, as the bottom screen's level list does.
- * The sequel attaches each level (makelevel) and only its own exits take it
- * away (deletelevel): do that first, or the old level stays on the stage. */
+/* Widescreen: the room's sides, in top-screen pixels. The game stops its
+ * camera where the stage's edge meets level.left - 5 (or level.right + 5),
+ * so the original never shows past them; the wider screen would, showing
+ * the art beyond a wall (the next room, a box out of reach). The sides are
+ * kept to the screen's margins: what the stage shows is never covered. */
+bool port_room_edges(const PortView *pv, float *sx0, float *sx1)
+{
+    Clip *lv = game_level();
+    if (!lv || !pv->widescreen)
+        return false;
+    /* the world map: past its sides is only more sea, and it looks right */
+    static Str *s_map;
+    if (!s_map)
+        s_map = str_c("mapscreen");
+    if (P.root->frame == clip_find_label(P.root, s_map))
+        return false;
+    Value *l = props_get(&lv->vars, str_c("left")), *r = props_get(&lv->vars, str_c("right"));
+    if (!l || !r)
+        return false;
+    double left = to_num(*l), right = to_num(*r);
+    if (isnan(left) || isnan(right) || right <= left)
+        return false;
+    /* the level is the root's child: its matrix is level -> stage */
+    float x0 = (float)(lv->m.a * (left - 5) + lv->m.tx), x1 = (float)(lv->m.a * (right + 5) + lv->m.tx);
+    x0 = pv->view.a * x0 + pv->view.tx;
+    x1 = pv->view.a * x1 + pv->view.tx;
+    *sx0 = x0 < pv->clip_x0 ? x0 : pv->clip_x0;
+    *sx1 = x1 > pv->clip_x1 ? x1 : pv->clip_x1;
+    return true;
+}
+
+/* Jump to a level, as the bottom screen's level list does, by the game's own
+ * two routes: out of the current level as its exits leave (the wipe's "exit":
+ * deletelevel, then the map screen), then in from the map as the map enters
+ * one (stopAllSounds; wipes.goto = the level; wipes.gotoAndPlay(2)). The game
+ * never goes from one level straight to another: doing that (deletelevel and
+ * a jump to the label) also unloaded `levelplace`, the placeholder the next
+ * level swaps into, and the airship came up without the player, a soft lock.
+ * port_frame makes the second step once the map has run a few frames. */
+static char goto_pending[24];
+static int goto_wait;
+
+static bool map_enter(const char *label)
+{
+    Clip *w = clip_child_by_name(P.root, str_c("wipes"));
+    if (!w || w->type != DO_SPRITE)
+        return false;
+    player_stop_sounds();
+    Str *g = str_c("goto");
+    str_onclip(g);
+    props_set(&w->vars, g, v_str(str_c(label)));
+    Value two = v_num(2);
+    g_gc_locked = true;
+    vm_call_method(v_clip(w), str_c("gotoAndPlay"), 1, &two);
+    g_gc_locked = false;
+    player_run_queue();
+    return true;
+}
+
 bool port_goto_label(const char *label)
 {
     int fr = clip_find_label(P.root, str_c(label));
-    if (!fr || fr == P.root->frame)
+    if (!fr || fr == P.root->frame || goto_pending[0])
         return false;   /* (to the frame it is on: Flash would do nothing either) */
+    int map = clip_find_label(P.root, str_c("mapscreen"));
+    if (map && P.root->frame == map && map_enter(label))
+        return true;    /* on the map already (its level clip is the last one, emptied) */
     Value *dl = props_get(&P.root->vars, str_c("deletelevel"));
-    if (dl && dl->t == V_OBJ && clip_child_by_name(P.root, s_level)) {
+    if (map && dl && dl->t == V_OBJ && clip_child_by_name(P.root, s_level)) {
         g_gc_locked = true;
         vm_call(*dl, v_clip(P.root), 0, NULL);
         g_gc_locked = false;
+        player_stop_sounds();
+        clip_goto(P.root, map, false);
+        player_run_queue();
+        snprintf(goto_pending, sizeof goto_pending, "%s", label);
+        goto_wait = 3;
+        return true;
     }
     player_stop_sounds();
     clip_goto(P.root, fr, false);
     player_run_queue();
     return true;
+}
+
+void port_frame(void)
+{
+    if (!goto_pending[0] || --goto_wait > 0)
+        return;
+    int map = clip_find_label(P.root, str_c("mapscreen"));
+    if (P.root->frame == map && !map_enter(goto_pending)) {
+        int fr = clip_find_label(P.root, str_c(goto_pending));
+        if (fr)
+            clip_goto(P.root, fr, false);
+    }
+    goto_pending[0] = 0;
 }
 
 static void dump_tree(FILE *f, Clip *c, int ind)
@@ -349,10 +437,45 @@ static void collect(Clip *c, const FlMatrix *pm, Pt *out, int *n, int max)
         collect(c->kids[i], &m, out, n, max);
 }
 
+/* is any button on the stage? What collect would find, from the buttons up:
+ * a level holds thousands of clips and few or no buttons */
+static bool any_button(void)
+{
+    for (int i = 0; i < g_nbuttons; i++) {
+        Clip *b = g_live_buttons[i];
+        FlMatrix m = b->m;
+        bool ok = b->visible;
+        Clip *c = b->parent;
+        for (; ok && c; c = c->parent) {
+            if (!c->visible || c->type != DO_SPRITE) {
+                ok = false;
+                break;
+            }
+            FlMatrix t;
+            mat_mul(&m, &c->m, &t);
+            m = t;
+            if (c == P.root)
+                break;
+        }
+        if (!ok || c != P.root)
+            continue;
+        float x0, y0, x1, y1;
+        if (button_hit_bounds(b, &m, &x0, &y0, &x1, &y1)) {
+            float cx = (x0 + x1) / 2, cy = (y0 + y1) / 2;
+            bool huge = x1 - x0 > g_stage_w * 1.5f;
+            if (!huge && cx >= 0 && cy >= 0 && cx <= g_stage_w && cy <= g_stage_h)
+                return true;
+        }
+    }
+    return false;
+}
+
 int port_buttons(float *xy, int max)
 {
     Pt pts[64];
     int n = 0;
+    if (g_nbuttons <= 0)
+        return 0;   /* none anywhere: skip the walk (a level has thousands of clips) */
     collect(P.root, &M_IDENT, pts, &n, max < 64 ? max : 64);
     for (int i = 0; i < n; i++) {
         xy[2 * i] = pts[i].x;

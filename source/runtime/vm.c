@@ -1,3 +1,6 @@
+#define VM_IMPL   /* defines the ops flash.h inlines for the scripts */
+#include <time.h>
+#include <stdlib.h>
 /* vm.c: the operations the recompiled AVM1 scripts (source/gen/scripts.c) call.
  * Each script is a C function that drives this small value stack; branches are
  * C gotos; each function body is a script of its own.
@@ -56,6 +59,34 @@ static void init_keys(void)
     k_callee = str_c("callee");
 }
 
+#ifdef KOOPA_HOST
+double g_script_us[65536];
+unsigned g_script_n[65536];
+uint16_t g_script_ch[65536];
+#endif
+
+#ifdef __3DS__
+/* main.c turns this on for one frame in eight: each script's time, the
+ * functions it calls included, into g_sprof_t (handlers run from the action
+ * queue go in the last slot, g_nscripts) */
+#include <3ds/types.h>
+#include <3ds/svc.h>
+bool g_sprof_on;
+uint32_t *g_sprof_t, *g_sprof_n;
+
+void sprof_add(int idx, uint32_t t)
+{
+    if (!g_sprof_t) {
+        g_sprof_t = calloc(g_nscripts + 1, sizeof *g_sprof_t);
+        g_sprof_n = calloc(g_nscripts + 1, sizeof *g_sprof_n);
+        if (!g_sprof_t || !g_sprof_n)
+            return;
+    }
+    g_sprof_t[idx] += t;
+    g_sprof_n[idx]++;
+}
+#endif
+
 void vm_run(int script, Clip *self)
 {
     init_keys();
@@ -71,6 +102,28 @@ void vm_run(int script, Clip *self)
     for (int i = 0; i < 8; i++)
         vm.regs[i] = v_undef();
     g_gc_locked = true;
+#ifdef KOOPA_HOST
+    /* KOOPA_SCRIPTPROF: time each script (functions it calls included) */
+    static int prof = -1;
+    if (prof < 0)
+        prof = getenv("KOOPA_SCRIPTPROF") != NULL;
+    if (prof) {
+        struct timespec a, b;
+        clock_gettime(CLOCK_MONOTONIC, &a);
+        g_scripts[script](&vm);
+        clock_gettime(CLOCK_MONOTONIC, &b);
+        g_script_us[script] += (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
+        g_script_n[script]++;
+        g_script_ch[script] = self->ch;
+    } else
+#endif
+#ifdef __3DS__
+    if (g_sprof_on) {
+        u64 a = svcGetSystemTick();
+        g_scripts[script](&vm);
+        sprof_add(script, (uint32_t)(svcGetSystemTick() - a));
+    } else
+#endif
     g_scripts[script](&vm);
     g_gc_locked = false;
 }
@@ -101,15 +154,19 @@ void vm_unimpl(Vm *vm, const char *what)
 /* vars, then child instances, then display properties */
 static bool clip_get_member(Clip *c, Str *name, Value *out)
 {
-    Value *v = props_get(&c->vars, name);
-    if (v) {
-        *out = *v;
-        return true;
-    }
-    Clip *k = clip_child_by_name(c, name);
-    if (k) {
-        *out = v_clip(k);
-        return true;
+    /* a name no clip has held as a variable or an instance name (Math, _x,
+     * most globals) cannot be found among them: skip both searches */
+    if (name->onclip) {
+        Value *v = props_get(&c->vars, name);
+        if (v) {
+            *out = *v;
+            return true;
+        }
+        Clip *k = clip_child_by_name(c, name);
+        if (k) {
+            *out = v_clip(k);
+            return true;
+        }
     }
     if (name->pid >= 0) {
         clip_get_prop(c, name->pid, out);
@@ -139,6 +196,7 @@ static void clip_set_member(Clip *c, Str *name, Value v)
         clip_set_prop(c, name->pid, v);
         return;
     }
+    str_onclip(name);
     props_set(&c->vars, name, v);
 }
 
@@ -403,8 +461,66 @@ void vm_DefineLocal2(Vm *vm)
         if (!props_get(&a->props, name))
             props_set(&a->props, name, v_undef());
     } else if (vm->target && !props_get(&vm->target->vars, name)) {
+        str_onclip(name);
         props_set(&vm->target->vars, name, v_undef());
     }
+}
+
+/* gen.py's fused pairs: push_str s then GetVariable / GetMember. On a full
+ * stack the push would be dropped, so do exactly the pair there */
+void vm_getvar_s(Vm *vm, int s)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_str(vm, s);
+        vm_GetVariable(vm);
+        return;
+    }
+    push(vm, get_variable(vm, g_str[s], NULL));
+}
+
+void vm_getmem_s(Vm *vm, int s)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_str(vm, s);
+        vm_GetMember(vm);
+        return;
+    }
+    Value o = pop(vm);
+    push(vm, member_get(o, g_str[s]));
+}
+
+/* getvar_s(a); getmem_s(b), fused: x.y */
+void vm_getvm_ss(Vm *vm, int a, int b)
+{
+    if (vm->sp + 1 >= VM_STACK) {
+        vm_getvar_s(vm, a);
+        vm_getmem_s(vm, b);
+        return;
+    }
+    push(vm, member_get(get_variable(vm, g_str[a], NULL), g_str[b]));
+}
+
+/* getmem_s(a); getmem_s(b), fused: .x.y */
+void vm_getmem_ss(Vm *vm, int a, int b)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_getmem_s(vm, a);
+        vm_getmem_s(vm, b);
+        return;
+    }
+    Value o = pop(vm);
+    push(vm, member_get(member_get(o, g_str[a]), g_str[b]));
+}
+
+/* push_reg(r); getmem_s(s), fused */
+void vm_getmem_rs(Vm *vm, int r, int s)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_reg(vm, r);
+        vm_getmem_s(vm, s);
+        return;
+    }
+    push(vm, member_get(r < 8 ? vm->regs[r] : v_undef(), g_str[s]));
 }
 
 void vm_GetMember(Vm *vm)
@@ -552,14 +668,17 @@ static void pop_args(Vm *vm, int n, Value *args, int cap)
 
 #define MAXARGS 16
 
-void vm_CallFunction(Vm *vm)
+static void call_function(Vm *vm, Str *name)
 {
-    Str *name = to_str(pop(vm));
     int n = (int)to_num(pop(vm));
     if (n < 0)
         n = 0;
     Value args[MAXARGS];
-    pop_args(vm, n, args, MAXARGS);
+    for (int i = 0; i < n; i++) {
+        Value a = pop(vm);
+        if (i < MAXARGS)
+            args[i] = a;
+    }
     if (n > MAXARGS)
         n = MAXARGS;
     Value holder;
@@ -567,6 +686,11 @@ void vm_CallFunction(Vm *vm)
     Value thisv = holder.t == V_UNDEF || (holder.t == V_OBJ && holder.u.o == P.global)
                       ? v_clip(vm->target ? vm->target : P.root) : holder;
     if (f.t == V_OBJ) {
+        /* a script function reads only its nargs arguments; the builtins
+         * may read past them and get undefined there */
+        if (f.u.o->kind != OBJ_FUNC)
+            for (int i = n; i < MAXARGS; i++)
+                args[i] = v_undef();
         push(vm, vm_call(f, thisv, n, args));
         return;
     }
@@ -578,13 +702,30 @@ void vm_CallFunction(Vm *vm)
     push(vm, v_undef());
 }
 
+void vm_CallFunction(Vm *vm)
+{
+    Str *name = to_str(pop(vm));
+    call_function(vm, name);
+}
+
+/* push_str(s); CallFunction, fused */
+void vm_callfunc_s(Vm *vm, int s)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_str(vm, s);
+        vm_CallFunction(vm);
+        return;
+    }
+    call_function(vm, g_str[s]);
+}
+
 Value vm_call_method(Value o, Str *name, int n, const Value *args)
 {
     if (o.t == V_CLIP) {
         Clip *c = to_clip(o);
         if (!c)
             return v_undef();
-        Value *v = props_get(&c->vars, name);
+        Value *v = name->onclip ? props_get(&c->vars, name) : NULL;
         if (v && v->t == V_OBJ)
             return vm_call(*v, o, n, args);
         bool handled = false;
@@ -628,11 +769,8 @@ Value vm_call_method(Value o, Str *name, int n, const Value *args)
     return v_undef();
 }
 
-void vm_CallMethod(Vm *vm)
+static void call_method_on(Vm *vm, Value o, int n, Value nv)
 {
-    Value nv = pop(vm);
-    Value o = pop(vm);
-    int n = (int)to_num(pop(vm));
     if (n < 0)
         n = 0;
     Value args[MAXARGS];
@@ -645,6 +783,79 @@ void vm_CallMethod(Vm *vm)
         return;
     }
     push(vm, vm_call_method(o, to_str(nv), n, args));
+}
+
+static void call_method(Vm *vm, Value nv)
+{
+    Value o = pop(vm);
+    int n = (int)to_num(pop(vm));
+    call_method_on(vm, o, n, nv);
+}
+
+void vm_CallMethod(Vm *vm)
+{
+    Value nv = pop(vm);
+    call_method(vm, nv);
+}
+
+/* push_str(s); CallMethod, fused */
+void vm_callmethod_s(Vm *vm, int s)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_str(vm, s);
+        vm_CallMethod(vm);
+        return;
+    }
+    call_method(vm, v_str(g_str[s]));
+}
+
+/* push_num(n); getvar_s(a); callmethod_s(s), fused: obj.method(...) with n
+ * arguments, as in Math.abs(x) */
+void vm_callmethod_ngs(Vm *vm, int n, int a, int s)
+{
+    if (vm->sp + 2 >= VM_STACK) {
+        vm_push_num(vm, n);
+        vm_getvar_s(vm, a);
+        vm_callmethod_s(vm, s);
+        return;
+    }
+    Value o = get_variable(vm, g_str[a], NULL);
+    if (o.t == V_OBJ && o.u.o->kind == OBJ_MATH && n >= 0 && n <= 2) {
+        /* Math.abs(x) and the like: what vm_call_method does for the Math
+         * object (a script's own Math.name first, then the builtin),
+         * without filling 16 argument slots */
+        Str *name = g_str[s];
+        bool own = false;
+        for (Obj *p = o.u.o; p; p = p->proto) {
+            if (props_get(&p->props, name)) {
+                own = true;
+                break;
+            }
+            if (p->proto == p)
+                break;
+        }
+        if (!own) {
+            Value args[2];
+            for (int i = 0; i < n; i++)
+                args[i] = pop(vm);
+            bool handled = false;
+            push(vm, builtin_call(name->bid, o, n, args, &handled));
+            return;
+        }
+    }
+    call_method_on(vm, o, n, v_str(g_str[s]));
+}
+
+/* push_num(n); callfunc_s(s), fused */
+void vm_callfunc_ns(Vm *vm, int n, int s)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_num(vm, n);
+        vm_callfunc_s(vm, s);
+        return;
+    }
+    vm->stack[vm->sp++] = v_num(n);
+    call_function(vm, g_str[s]);
 }
 
 static Value construct(Value ctor, int n, const Value *args)
@@ -812,6 +1023,39 @@ void vm_SetProperty(Vm *vm)
 
 void vm_Pop(Vm *vm) { pop(vm); }
 
+/* PushDuplicate; if (!pop_bool) goto L; Pop: the left side of a && keeps its
+ * value for L when false, is dropped when true */
+bool vm_and_b(Vm *vm)
+{
+    if (vm->sp == 0 || vm->sp >= VM_STACK) {
+        vm_PushDuplicate(vm);
+        bool b = vm_pop_bool(vm);
+        if (b)
+            vm_Pop(vm);
+        return b;
+    }
+    bool b = to_bool(vm->stack[vm->sp - 1]);
+    if (b)
+        vm->sp--;
+    return b;
+}
+
+/* PushDuplicate; if (pop_bool) goto L; Pop: the left side of a || */
+bool vm_or_b(Vm *vm)
+{
+    if (vm->sp == 0 || vm->sp >= VM_STACK) {
+        vm_PushDuplicate(vm);
+        bool b = vm_pop_bool(vm);
+        if (!b)
+            vm_Pop(vm);
+        return b;
+    }
+    bool b = to_bool(vm->stack[vm->sp - 1]);
+    if (!b)
+        vm->sp--;
+    return b;
+}
+
 void vm_PushDuplicate(Vm *vm)
 {
     Value v = vm->sp ? vm->stack[vm->sp - 1] : v_undef();
@@ -843,6 +1087,83 @@ void vm_StrictEquals(Vm *vm)
 {
     Value b = pop(vm), a = pop(vm);
     push(vm, v_bool(strict_eq(a, b)));
+}
+
+static Value to_prim(Value v);
+
+/* A comparison feeding an If (_b), a constant operand pushed just before (_n),
+ * or both (_nb), fused: the same values, without the stack round trips. The
+ * constant forms need the slot the push would have taken. */
+bool vm_Less2_b(Vm *vm) { Value b = pop(vm), a = pop(vm); return to_bool(abstract_less(a, b)); }
+bool vm_Greater_b(Vm *vm) { Value b = pop(vm), a = pop(vm); return to_bool(abstract_less(b, a)); }
+bool vm_Equals2_b(Vm *vm) { Value b = pop(vm), a = pop(vm); return abstract_eq(a, b); }
+bool vm_StrictEquals_b(Vm *vm) { Value b = pop(vm), a = pop(vm); return strict_eq(a, b); }
+
+#define CMP_N(op, expr)                                \
+    void vm_##op##_n(Vm *vm, double k)                 \
+    {                                                  \
+        if (vm->sp >= VM_STACK) {                      \
+            vm_push_num(vm, k);                        \
+            vm_##op(vm);                               \
+            return;                                    \
+        }                                              \
+        Value b = v_num(k), a = pop(vm);               \
+        push(vm, expr);                                \
+    }                                                  \
+    bool vm_##op##_nb(Vm *vm, double k)                \
+    {                                                  \
+        if (vm->sp >= VM_STACK) {                      \
+            vm_push_num(vm, k);                        \
+            return vm_##op##_b(vm);                    \
+        }                                              \
+        Value b = v_num(k), a = pop(vm);               \
+        return to_bool(expr);                          \
+    }
+CMP_N(Less2, abstract_less(a, b))
+CMP_N(Greater, abstract_less(b, a))
+CMP_N(Equals2, v_bool(abstract_eq(a, b)))
+CMP_N(StrictEquals, v_bool(strict_eq(a, b)))
+#undef CMP_N
+
+void vm_Add2_n(Vm *vm, double k)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_num(vm, k);
+        vm_Add2(vm);
+        return;
+    }
+    Value a = pop(vm);
+    if (a.t == V_NUM) {
+        push(vm, v_num(a.u.n + k));
+        return;
+    }
+    a = to_prim(a);
+    if (a.t == V_STR)
+        push(vm, v_str(str_cat(to_str(a), to_str(v_num(k)))));
+    else
+        push(vm, v_num(to_num(a) + k));
+}
+
+void vm_Subtract_n(Vm *vm, double k)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_num(vm, k);
+        vm_Subtract(vm);
+        return;
+    }
+    double a = to_num(pop(vm));
+    push(vm, v_num(a - k));
+}
+
+void vm_Multiply_n(Vm *vm, double k)
+{
+    if (vm->sp >= VM_STACK) {
+        vm_push_num(vm, k);
+        vm_Multiply(vm);
+        return;
+    }
+    double a = to_num(pop(vm));
+    push(vm, v_num(a * k));
 }
 
 void vm_Less2(Vm *vm)
