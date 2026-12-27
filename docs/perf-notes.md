@@ -95,6 +95,21 @@ movie itself runs at 30 fps (the first game was 20).
   it failed silently and the toast guessed. Now the buffer is the file's
   size (`plat_save_size`), every failure is logged, and the toast says the
   real reason (`g_state_error`). The periodic log line now shows heap free.
+- The 1.0.0 `.cia` crashed at launch from the HOME Menu (the `.3dsx` was
+  fine: the Homebrew Launcher brings its own exheader). Two gaps in
+  `meta/cia.rsf`, found from Luma crash dumps:
+  1. No `MemoryType`: the kernel-flags descriptor was `ff000001` (region 0)
+     and Luma's loader (`LoadProcessImpl`) refuses a region of 0. Exception
+     in `loader`, PC = its panic stub, R0 = 0x1FE (the descriptor prefix it
+     scans for), R2 = 0 (no region). Fix: `MemoryType: Application`.
+  2. The DSP memory was mapped read-only (`0x1FF00000-0x1FF7FFFF:r`):
+     `ndspInit` writes to it and took a permission data abort in our own
+     process. Fix: map it read-write.
+  A first guess (the 8 MB code failing to decompress) was wrong: the panic
+  stub sits after the decompressor but is shared by every check. To read a
+  loader dump: pull `boot.firm`, extract and BLZ-decompress the loader's
+  `.code`, disassemble at 0x14000000 and find the caller from LR.
+  Check a built `.cia`'s exheader kernel descriptors before shipping.
 
 ## Widescreen room edges
 
