@@ -39,11 +39,19 @@ on the desktop build). Brief dips happen when a new area's art loads.
 
 ### `.cia` (HOME Menu)
 
-Download `koopas_revenge_2_3ds.cia` from the [releases](../../releases) page and install it with FBI,
+Scan this with FBI (*Remote Install → Scan QR Code*) to download and install the latest release:
+
+<p align="center">
+  <img src="meta/qr_cia.png" alt="QR code for the latest .cia" width="200">
+</p>
+
+Or download `koopas_revenge_2_3ds.cia` from the [releases](../../releases) page and install it with FBI,
 or put it in `/cias/` on the SD card and install it from FBI's *SD* browser.
 
-**Updating:** an installed `.cia` doesn't update itself. Install the new one over it: it has the
-same title ID, so it replaces the old version. Saves live in `sdmc:/3ds/koopas_revenge_2_3ds/`,
+The QR code links to the latest release, so scanning it again always gets the newest version.
+
+**Updating:** an installed `.cia` doesn't update itself. Install the new one over it, by scanning
+the QR code again or from `/cias/`: it has the same title ID, so it replaces the old version. Saves live in `sdmc:/3ds/koopas_revenge_2_3ds/`,
 so updating keeps them, and the `.3dsx` and the `.cia` share them. A save state made by an older
 version may not load in a newer one (the port says so); the game's own save files always carry over.
 
