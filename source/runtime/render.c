@@ -9,6 +9,8 @@
 
 static RenderFilter filter;
 static void *filter_ctx;
+static Clip *stretch_c;
+static FlMatrix stretch_m;
 static bool cull_on;
 static float cull_x0, cull_y0, cull_x1, cull_y1;
 static int cur_cmat = -1;
@@ -91,6 +93,15 @@ void render_set_filter(RenderFilter f, void *ctx)
 {
     filter = f;
     filter_ctx = ctx;
+    if (!f)
+        stretch_c = NULL;
+}
+
+void render_set_stretch(Clip *c, const FlMatrix *m)
+{
+    stretch_c = c && m ? c : NULL;
+    if (stretch_c)
+        stretch_m = *m;
 }
 
 static void draw_shape_index(int si, const FlMatrix *m, const FlCxform *cx)
@@ -179,7 +190,12 @@ static void draw(Clip *c, const FlMatrix *pm, const FlCxform *pcx, int level)
     if (cx.mul[3] <= 0 && cx.add[3] <= 0 && !plat_in_mask())
         return;     /* invisible hit boxes */
     FlMatrix m;
-    mat_mul(&c->m, pm, &m);
+    if (c == stretch_c) {
+        FlMatrix t;
+        mat_mul(&c->m, &stretch_m, &t);
+        mat_mul(&t, pm, &m);
+    } else
+        mat_mul(&c->m, pm, &m);
     if (cull_on && c->type == DO_SPRITE && sprite_offscreen(c, &m)) {
         RC(g_rc_boxcull);
         return;

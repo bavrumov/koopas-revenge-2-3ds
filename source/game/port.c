@@ -9,6 +9,7 @@
 
 static Str *s_level, *s_player;
 static bool widescreen_now;
+static Str *s_wipes;
 static int ch_cover, ch_cover2, ch_border;
 
 /* characters of the sequel the port treats specially (checked at start-up
@@ -126,6 +127,16 @@ void port_set_top_filter(bool on)
     float x0 = -pv.view.tx / pv.view.a, x1 = (TOP_W - pv.view.tx) / pv.view.a;
     float y0 = -pv.view.ty / pv.view.d, y1 = (TOP_H - pv.view.ty) / pv.view.d;
     render_set_cull(on, x0 - 8, y0 - 8, x1 + 8, y1 + 8);
+    /* widescreen: the game's wipe (the triangles between the map and a level)
+     * covers its 550 px stage; stretched sideways it covers the whole top
+     * screen, as it covers the whole window in Flash */
+    Clip *w = on && widescreen_now ? clip_child_by_name(P.root, s_wipes ? s_wipes : (s_wipes = str_c("wipes"))) : NULL;
+    if (w && w->type == DO_SPRITE) {
+        float sx = (x1 - x0) / g_stage_w;
+        FlMatrix st = {sx, 0, 0, 1, x0, 0};
+        render_set_stretch(w, &st);
+    } else
+        render_set_stretch(NULL, NULL);
 }
 
 static int var_int(Clip *c, const char *name, int dflt)

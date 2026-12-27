@@ -23,6 +23,10 @@ void render_set_cull(bool on, float x0, float y0, float x1, float y1);
 /* Return false to skip a clip (and its children). */
 typedef bool (*RenderFilter)(void *ctx, Clip *c);
 void render_set_filter(RenderFilter f, void *ctx);
+/* Draw one clip with an extra matrix after its own (in its parent's space),
+ * in its usual place among the others; NULL for none. Cleared by
+ * render_set_filter(NULL, ...), as a top-screen pass ends. */
+void render_set_stretch(Clip *c, const FlMatrix *m);
 void render_clip(Clip *c, const FlMatrix *view);
 /* A shape character on its own (icons for the bottom screen). */
 void render_shape(int ch, const FlMatrix *m, const FlCxform *cx);

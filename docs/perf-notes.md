@@ -76,6 +76,7 @@ movie itself runs at 30 fps (the first game was 20).
 | hw5 | exec cache + fusions | airship 20, 1-1 20-30, map 30 |
 | hw6 | (same) | 1-1 26-28, sprinting dips to 20 |
 | hw8 | no SYNCDRAW, Math/call shortcuts, savestate buffer fix | 1-1, 1-2, tutorial ~30 (rarely < 28); wait 0 in play; slow frames only on area loads (texture uploads) and rare 60-100 ms script frames. Heap free in levels ~10.4 MB + ~1 MB: confirms the 16 MB load buffer could never be had. Savestate save+load in 1-2 worked |
+| hw9 | room-edge bars | 1-1, 1-2 (both exits), airship: 30 fps almost throughout (a few 300-frame windows at 26-28, one area load window at 13-18). Edge bars right. Long pauses fine (pause frames 6-7 ms). Two savestates saved and loaded. The ~20 fps at a level's start is texture streaming: frames 216-228 each upload 512 KB (30 ms of top). No crash, heap steady at ~11.1 MB + 0.2-1.5 MB |
 | hw7 | one tick per frame, bottom skip, levelplace fix | 1-1 mostly 28-30; 1-2 ~20-24; airship 20 when sprinting. Scripts 1-1 ~23 ms, top 9; 1-2 scripts 24, top 5. wait 8-16 ms on slow frames (see SYNCDRAW) |
 
 ## Bugs found along the way
@@ -100,6 +101,15 @@ The game clamps its camera so the stage's edge meets `level.left - 5` /
 those walls: wall art, the next room, the music room's box 76. Now
 `port_room_edges` covers the margin past them with the pillarbox colour
 (never the stage itself; not on the world map). Drawing only, no game change.
+
+## The wipe in widescreen
+
+The game's wipe (`_root.wipes`, the triangles between the map and a level)
+covers its 550 px stage, so in widescreen the margins showed the map or the
+level during it (hw9). `port_set_top_filter` now gives that one clip an extra
+sideways stretch (`render_set_stretch`, in its usual place among the clips) to
+the width of the top screen, as the wipe covers the whole window in Flash.
+Drawing only: in the A/B only the draw hashes of the 33 wipe frames differ.
 
 ## Open items
 
@@ -134,3 +144,9 @@ ends at box 75; box 76 is past the wall, now covered.
 `call to undefined function showdigits` / `behead`: the game calls them from
 a load handler before the enterFrame handler that defines them has run.
 Flash ignores such calls too: same behaviour, log noise only.
+
+`call to undefined function enemy (in clip ch 21, ...)` (hw9, 1-1, 15 at a
+time): a block (s219) calls `hit.bump(0)`, the bump breaks the block and its
+inner clip is removed in the middle of its own enterFrame; lookups on a dead
+clip find nothing (vm.c `get_variable` checks `alive`), so its enemy() calls
+for the rest of that frame are skipped. The block is gone: no game effect.
