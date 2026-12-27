@@ -188,6 +188,7 @@ static void screenshot(void)
 
 static float cur_x = -1000, cur_y = -1000;  /* the mouse, stage coordinates: off the stage until touched */
 static bool touch_was;
+static bool was_paused, input_gate;   /* see the main loop */
 
 /* The game's control schemes (its Controls screen cycles them): which keys
  * move, jump, attack and use the item box. The buttons stay the same whatever
@@ -334,18 +335,31 @@ int main(void)
         BottomAction act = bottom_update(down, held, &gs);
         if (act == BA_QUIT)
             break;
-        if (!bottom_paused()) {
-            map_keys(held);
+        /* The press or touch that closed the pause menu is still down on
+         * the next frame: the game would take it (A on the map starts the
+         * level under the cursor, a touch scrolls it). After the menu
+         * closes, the game gets no buttons and no touch until all are let
+         * go (the circle pad's position aside). */
+        bool paused_now = bottom_paused();
+        if (was_paused && !paused_now)
+            input_gate = true;
+        was_paused = paused_now;
+        if (input_gate && !(held & ~(u32)(KEY_CPAD_RIGHT | KEY_CPAD_LEFT | KEY_CPAD_UP | KEY_CPAD_DOWN |
+                                          KEY_CSTICK_RIGHT | KEY_CSTICK_LEFT | KEY_CSTICK_UP | KEY_CSTICK_DOWN)))
+            input_gate = false;
+        if (!paused_now) {
+            const u32 held_g = input_gate ? 0 : held;
+            map_keys(held_g);
             /* the mouse: the bottom screen's copy of the menus. The game's
              * menus all take the keys; only its first screen ("click anywhere")
              * wants a click, which A gives there */
             float tx, ty;
-            bool touching = bottom_touch_stage(&gs, &tx, &ty);
+            bool touching = !input_gate && bottom_touch_stage(&gs, &tx, &ty);
             if (touching) {
                 cur_x = tx;
                 cur_y = ty;
             }
-            bool start_tap = !touching && !strcmp(gs.label, "preloader") && (held & (KEY_A | KEY_B));
+            bool start_tap = !touching && !strcmp(gs.label, "preloader") && (held_g & (KEY_A | KEY_B));
             if (start_tap) {
                 /* the first screen's "click to play": the buttons do it too */
                 cur_x = g_stage_w / 2;
