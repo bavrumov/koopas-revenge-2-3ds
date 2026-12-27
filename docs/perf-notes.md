@@ -19,8 +19,10 @@ ftpd after each play).
   `KOOPA_ANYSTATE=1`). `KOOPA_TEXSTAT=1` prints "ticks avg".
   `KOOPA_SCRIPTPROF=1` times every script.
 - Host profile: run 200000 frames, `sample PID 6 -file samp.txt`, then
-  `tools/py scratchpad/tree.py samp.txt FUNC` (self time under FUNC).
-- A/B check after any runtime change: `scratchpad/ab.sh OLDBIN OLDROMFS OUT`
+  `python3 tools/perf/tree.py samp.txt FUNC` (self time under FUNC), or
+  `tools/perf/incl.py` (time of each direct child of FUNC).
+- A/B check after any runtime change: `tools/perf/ab.sh OLDBIN OLDROMFS OUT` (OUT absolute; the
+  host states it loads are in `tools/perf/states/`)
   (19 scenarios incl. airship, 1-1 from a state, save/reload, 15 levels by
   goto); every scenario must say `same`.
 - The Old 3DS costs ~18x the host's cycles per VM op: the 16 KB L1
