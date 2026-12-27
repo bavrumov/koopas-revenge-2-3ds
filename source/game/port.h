@@ -55,8 +55,10 @@ void port_snap(int dir, float *x, float *y);
 
 /* Widescreen extras drawn before the movie (top screen). */
 void port_draw_under(void);
+bool port_room_edges(const PortView *pv, float *sx0, float *sx1);
 /* Jump to a root label (a level, the map), leaving the current level properly. */
 bool port_goto_label(const char *label);
+void port_frame(void);   /* once a frame, before the ticks: finishes a port_goto_label */
 
 /* the Newgrounds medals, kept by the port */
 #define PORT_NMEDALS 20

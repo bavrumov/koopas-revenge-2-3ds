@@ -59,6 +59,20 @@ void plat_sound_stop_all(void)
 {
 }
 
+/* the size of a saved file, 0 if there is none */
+size_t plat_save_size(const char *name)
+{
+    char p[256];
+    snprintf(p, sizeof p, "build/host_save" "/%s", name);
+    FILE *f = fopen(p, "rb");
+    if (!f)
+        return 0;
+    fseek(f, 0, SEEK_END);
+    long n = ftell(f);
+    fclose(f);
+    return n > 0 ? (size_t)n : 0;
+}
+
 bool plat_save_read(const char *name, char *buf, size_t cap, size_t *len)
 {
     char p[256];
@@ -124,7 +138,7 @@ void plat_mask_pop(void)
  * uploads them (power-of-two sides, RGBA8), without rasterizing */
 static bool tex_count_only;
 /* the 3DS texture cache, simulated: same budget, least recently used goes first */
-#define SIM_BUDGET (20ul << 20)
+#define SIM_BUDGET (16ul << 20)
 static uint8_t *sim_loaded;
 static uint32_t *sim_last;
 static unsigned long sim_bytes, sim_frame_up, sim_up_max, sim_up_total;
@@ -133,6 +147,8 @@ static uint32_t *tex_seen;      /* frame number each image was last counted in *
 static uint32_t tex_frame;
 static unsigned long tex_frame_bytes;
 static int tex_frame_n;
+static float sim_w = 400, sim_h = 240;
+static long sim_calls, sim_vis;    /* the simulated screen, for the 3DS's quad cull */
 
 static unsigned pow2u(unsigned v)
 {
@@ -146,10 +162,39 @@ static int cur_cmat = -1;
 static int pix_x = -1, pix_y = -1;   /* KOOPA_PIX=x,y: log what is drawn there */
 void plat_set_cmat(int cmat) { cur_cmat = cmat; }
 
+unsigned long g_draw_hash;
 void plat_draw_image(int img, float u0, float v0, float u1, float v1, const FlMatrix *m, const FlCxform *cx)
 {
     const FlImage *im = &g_images[img];
     if (tex_count_only) {
+        sim_calls++;
+        {
+            extern unsigned long g_draw_hash;
+            const uint32_t *w = (const uint32_t *)m;
+            g_draw_hash = (g_draw_hash ^ (unsigned)img) * 1099511628211ul;
+            for (int i = 0; i < 6; i++)
+                g_draw_hash = (g_draw_hash ^ w[i]) * 1099511628211ul;
+            const int16_t *cv = (const int16_t *)cx;
+            for (int i = 0; i < 8; i++)
+                g_draw_hash = (g_draw_hash ^ (uint16_t)cv[i]) * 1099511628211ul;
+        }
+        {
+            /* as the 3DS: a quad off the screen loads nothing */
+            FlMatrix M;
+            mat_mul(m, &view, &M);
+            float qx[4], qy[4];
+            mat_apply(&M, u0, v0, &qx[0], &qy[0]);
+            mat_apply(&M, u1, v0, &qx[1], &qy[1]);
+            mat_apply(&M, u0, v1, &qx[2], &qy[2]);
+            mat_apply(&M, u1, v1, &qx[3], &qy[3]);
+            float a0 = fminf(fminf(qx[0], qx[1]), fminf(qx[2], qx[3])), a1 = fmaxf(fmaxf(qx[0], qx[1]), fmaxf(qx[2], qx[3]));
+            float b0 = fminf(fminf(qy[0], qy[1]), fminf(qy[2], qy[3])), b1 = fmaxf(fmaxf(qy[0], qy[1]), fmaxf(qy[2], qy[3]));
+            if (a1 < 0 || a0 > sim_w || b1 < 0 || b0 > sim_h)
+                return;
+            sim_vis++;
+        }
+        if (cur_cmat >= 0 && getenv("KOOPA_CMATLOG"))
+            fprintf(stderr, "cmat f%u img %d cmat %d %dx%d\n", tex_frame, img, cur_cmat, im->w, im->h);
         unsigned long b = (unsigned long)pow2u(im->w) * pow2u(im->h) * 4;
         if (tex_seen[img] != tex_frame) {
             tex_seen[img] = tex_frame;
@@ -554,6 +599,7 @@ int main(int argc, char **argv)
         else if (!strcmp(argv[i], "--scale") && i + 1 < argc) scale = (float)atof(argv[++i]);
         else { fprintf(stderr, "unknown option %s\n", argv[i]); return 2; }
     }
+    g_state_any_build = getenv("KOOPA_ANYSTATE") != NULL;
     if (!pak_open(romfs))
         return 1;
     imgs = calloc(g_nimages, sizeof *imgs);
@@ -573,12 +619,17 @@ int main(int argc, char **argv)
     bool mouse_down = false;
     for (int f = 1; f <= frames; f++) {
         apply_keys(keys, f);
-        if (go && atoi(go) == f) {
-            /* F:LABEL  jump the root timeline to a label, as the bottom screen's level list does */
-            const char *lab = strchr(go, ':');
-            if (lab)
-                port_goto_label(lab + 1);
-        }
+        /* F:LABEL[,F:LABEL...]  go to a level, as the bottom screen's level list does */
+        for (const char *g = go; g && *g; g = strchr(g, ',') ? strchr(g, ',') + 1 : NULL)
+            if (atoi(g) == f) {
+                const char *lab = strchr(g, ':');
+                if (lab) {
+                    char buf[32];
+                    size_t n = strcspn(lab + 1, ",");
+                    snprintf(buf, sizeof buf, "%.*s", (int)n, lab + 1);
+                    port_goto_label(buf);
+                }
+            }
         float mx, my;
         if (click_at(clicks, f, &mx, &my)) {
             player_mouse(mx, my, true);
@@ -612,10 +663,17 @@ int main(int argc, char **argv)
                 fprintf(stderr, "anim f%d: alive %d frame %d/%d playing %d kids %d parent-is-root %d\n", f, anim->alive,
                         anim->frame, anim->nframes, anim->playing, anim->nkids, anim->parent == P.root);
         }
+        port_frame();
         player_tick();
         clock_gettime(CLOCK_MONOTONIC, &t1);
         if (save_state && atoi(save_state) == f)
             state_save(strchr(save_state, ':') + 1, -1, 0);
+        if (getenv("KOOPA_CHTRACE")) {
+            Clip *t = find_ch(P.root, atoi(getenv("KOOPA_CHTRACE")), NULL);
+            if (t)
+                fprintf(stderr, "ch%s f%d: frame %d/%d %s kids %d vis %d parent ch %d\n", getenv("KOOPA_CHTRACE"), f, t->frame,
+                        t->nframes, t->playing ? "play" : "stop", t->nkids, t->visible, t->parent ? t->parent->ch : -1);
+        }
         if (getenv("KOOPA_DUMPAT") && atoi(getenv("KOOPA_DUMPAT")) == f) {
             fprintf(stderr, "f%d: ", f);
             port_debug_dump(stderr);
@@ -627,6 +685,8 @@ int main(int argc, char **argv)
         {
             static double tick_sum, tick_max;
             double us = (t1.tv_sec - t0.tv_sec) * 1e6 + (t1.tv_nsec - t0.tv_nsec) / 1e3;
+            if (getenv("KOOPA_TICKS"))
+                fprintf(stderr, "tick f%d %.0f us\n", f, us);
             if (f > 5) {
                 tick_sum += us;
                 if (us > tick_max)
@@ -686,10 +746,56 @@ int main(int argc, char **argv)
             PortView pv;
             port_top_view(&pv);
             view = pv.view;
+            sim_w = 400;
+            sim_h = 240;
+            struct timespec r0, r1, r2;
+            clock_gettime(CLOCK_MONOTONIC, &r0);
+            GameState gs_t;
+            port_state(&gs_t);
+            if (getenv("KOOPA_RENDERT") && f % 100 == 0) {
+                struct timespec q0, q1;
+                clock_gettime(CLOCK_MONOTONIC, &q0);
+                for (int k = 0; k < 100; k++)
+                    port_state(&gs_t);
+                clock_gettime(CLOCK_MONOTONIC, &q1);
+                fprintf(stderr, "port_state %.2f us, nbuttons %d (%d on stage)\n",
+                        ((q1.tv_sec - q0.tv_sec) * 1e6 + (q1.tv_nsec - q0.tv_nsec) / 1e3) / 100, g_nbuttons, gs_t.nbuttons);
+            }
             port_set_top_filter(true);
+            if (pv.widescreen)
+                port_draw_under();
+            clock_gettime(CLOCK_MONOTONIC, &r1);
             render_clip(P.root, &M_IDENT);
             render_set_filter(NULL, NULL);
+            clock_gettime(CLOCK_MONOTONIC, &r2);
+            if (getenv("KOOPA_RENDERT") && f > 220) {
+                static double a, b;
+                static int n;
+                a += (r1.tv_sec - r0.tv_sec) * 1e6 + (r1.tv_nsec - r0.tv_nsec) / 1e3;
+                b += (r2.tv_sec - r1.tv_sec) * 1e6 + (r2.tv_nsec - r1.tv_nsec) / 1e3;
+                if (++n % 100 == 0)
+                    fprintf(stderr, "render f%d: state+under %.1f us, walk %.1f us\n", f, a / n, b / n);
+            }
+            if (getenv("KOOPA_TEXSTAT_BOTTOM")) {
+                /* the bottom screen's copy of the stage, as menus and dialogs show it */
+                float ms = fminf(320.0f / g_stage_w, 218.0f / g_stage_h);
+                view = (FlMatrix){ms, 0, 0, ms, (320 - g_stage_w * ms) / 2, 22};
+                sim_w = 320;
+                if (getenv("KOOPA_OLDBOTTOM")) { sim_w = sim_h = 1e9f; render_set_cull(false, 0, 0, 0, 0); } else render_set_cull(true, -8, -8, g_stage_w + 8, g_stage_h + 8);
+                render_clip(P.root, &M_IDENT);
+                render_set_cull(false, 0, 0, 0, 0);
+            }
             tex_count_only = false;
+            if (getenv("KOOPA_DRAWCOUNT")) {
+                extern long g_rc_draw, g_rc_vis, g_rc_shape, g_rc_cull, g_rc_spr, g_rc_boxcull, g_rc_recomp;
+                fprintf(stderr, "dc%d calls %ld visible %ld; draw %ld pass %ld sprites %ld shapes %ld culled %ld boxcull %ld recomp %ld hash %016lx\n", f, sim_calls, sim_vis,
+                        g_rc_draw, g_rc_vis, g_rc_spr, g_rc_shape, g_rc_cull, g_rc_boxcull, g_rc_recomp, g_draw_hash);
+                g_rc_recomp = 0;
+                g_draw_hash = 0;
+                g_rc_draw = g_rc_vis = g_rc_shape = g_rc_cull = g_rc_spr = g_rc_boxcull = 0;
+            }
+            sim_calls = sim_vis = 0;
+            if (getenv("KOOPA_TEXFRAMES")) fprintf(stderr, "tf%d %lu KB %d imgs up %lu KB\n", f, tex_frame_bytes >> 10, tex_frame_n, sim_frame_up >> 10);
             if (f > 50) {
                 /* after the start-up loads: what the 3DS uploads in a frame */
                 if (sim_frame_up > sim_up_max) {
@@ -727,9 +833,34 @@ int main(int argc, char **argv)
                 port_draw_under();
             render_clip(P.root, &M_IDENT);
             render_set_filter(NULL, NULL);
+            float e0, e1;
+            if (!stage && port_room_edges(&pv, &e0, &e1)) {
+                fill_rect(0, 0, (int)(e0 + 0.5f), FH, 0x101010ffu);
+                fill_rect((int)(e1 + 0.5f), 0, FW, FH, 0x101010ffu);
+            }
             char path[512];
             snprintf(path, sizeof path, "%s/%05d.png", dump, f);
             stbi_write_png(path, FW, FH, 4, fb, FW * 4);
+        }
+    }
+    if (getenv("KOOPA_SCRIPTPROF")) {
+        extern double g_script_us[65536];
+        extern unsigned g_script_n[65536];
+        extern uint16_t g_script_ch[65536];
+        double tot = 0;
+        for (int i = 0; i < 65536; i++)
+            tot += g_script_us[i];
+        fprintf(stderr, "scripts total %.0f us\n", tot);
+        for (int k = 0; k < 15; k++) {
+            int b = -1;
+            for (int i = 0; i < 65536; i++)
+                if (g_script_us[i] > 0 && (b < 0 || g_script_us[i] > g_script_us[b]))
+                    b = i;
+            if (b < 0)
+                break;
+            fprintf(stderr, "  s%d (ch %d): %.0f us, %u runs, %.1f us/run, %.1f%%\n", b, g_script_ch[b], g_script_us[b], g_script_n[b],
+                    g_script_us[b] / g_script_n[b], 100 * g_script_us[b] / tot);
+            g_script_us[b] = -1;
         }
     }
     port_debug_dump(stderr);

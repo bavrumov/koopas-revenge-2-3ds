@@ -11,9 +11,9 @@ Flash Player 8 did, drawing on the 3DS GPU at the original 30 fps. It is the
 same method, and largely the same runtime, as
 [A Koopa's Revenge 3DS](https://github.com/bavrumov/koopas-revenge-3ds).
 
-**Status: 1.0, in testing.** The whole game runs in the desktop build of the runtime
-(menus, the three save files, the world maps, levels, medals). It has not yet been
-played through on a 3DS.
+**Status: 1.0.** Plays on an Old 3DS at the original 30 fps almost throughout
+(tested through the tutorial, the airship hub, 1-1 and 1-2, and every level's start
+on the desktop build). Brief dips happen when a new area's art loads.
 
 <p align="center">
   <img src="meta/banner.png" alt="banner" width="384">
@@ -22,9 +22,11 @@ played through on a 3DS.
 ## Features
 
 - Every level of the five worlds, the hub, the switch palaces and the secret levels, with the original music and sounds
-- **Widescreen top screen.** Levels are drawn at 0.6x, so the full height fits and you see more of the level to each side than Flash showed
+- **Widescreen top screen.** Levels are drawn at 0.6x, so the full height fits and you see more of the level to each side than Flash showed. At a room's walls the screen is closed off where the original's camera stops, and the game's wipe covers the whole screen
 - **A bottom screen that adds to the game:**
-  - in levels: the level's name, lives, coins, star coins, your item box, Koopalings rescued and medals
+  - in levels: the level's name, lives, coins, star coins, your item box, Koopalings rescued, medals and the button map
+  - on the map and in the game's menu: which buttons do what (the game says "press P": that's SELECT)
+  - a frame-rate counter
   - in menus and dialogs: a touch copy of the screen, so you can tap the buttons (the save-file screens are mouse-only in the original)
   - START pauses: resume, save / load state, level select, medals, music on/off, exit
 - **Level select:** jump to any level you have beaten, as the hub doors would
@@ -40,9 +42,10 @@ played through on a 3DS.
 Download `koopas_revenge_2_3ds.cia` from the [releases](../../releases) page and install it with FBI,
 or put it in `/cias/` on the SD card and install it from FBI's *SD* browser.
 
-Saves live in `sdmc:/3ds/koopas_revenge_2_3ds/`, so updating keeps them, and the `.3dsx` and the
-`.cia` share them. An installed `.cia` doesn't update itself: install the new one over it
-(same title ID).
+**Updating:** an installed `.cia` doesn't update itself. Install the new one over it: it has the
+same title ID, so it replaces the old version. Saves live in `sdmc:/3ds/koopas_revenge_2_3ds/`,
+so updating keeps them, and the `.3dsx` and the `.cia` share them. A save state made by an older
+version may not load in a newer one (the port says so); the game's own save files always carry over.
 
 ### `.3dsx` (Homebrew Launcher)
 
@@ -113,6 +116,9 @@ audio with NDSP.
 
 The game's Newgrounds medals are kept by the port: the Newgrounds API is a stub that
 records them in `medals.txt`. Nothing goes over the network.
+
+Performance notes (what was tried on the Old 3DS, what helped, what didn't) are in
+`docs/perf-notes.md`.
 
 Diagnostics: the log in `sdmc:/3ds/koopas_revenge_2_3ds/log.txt` notes the frame rate every
 ten seconds and any frame over 50 ms, with where the time went. The pause screen shows

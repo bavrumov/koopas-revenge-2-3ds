@@ -193,7 +193,7 @@ static void do_load_state(void)
         audio_music_restart(si, loops);
         show_toast("State loaded");
     } else {
-        show_toast("This state can't be loaded (an older version?)");
+        show_toast(g_state_error);
     }
 }
 
@@ -405,20 +405,49 @@ static void draw_level(const GameState *gs)
     text(8, 212, 10, C_DIM, "START  pause, savestates, levels, medals");
 }
 
-static void draw_mirror(void)
+/* the game's control setup (the main menu's, or the pause box's): its key
+ * schemes are for a keyboard. On the 3DS every scheme plays the same */
+static bool controls_screen(void)
+{
+    for (int i = 0; i < P.root->nkids; i++) {
+        Clip *k = P.root->kids[i];
+        if ((k->ch == 6258 && k->frame == 5) || (k->ch == 7543 && k->frame == 111))
+            return k->visible;
+    }
+    return false;
+}
+
+static void draw_mirror(const GameState *gs)
 {
     mirror_layout();
     FlMatrix v = {mirror_s, 0, 0, mirror_s, mirror_ox, mirror_oy};
     gpu_set_view(&v);
     gpu_rect(0, 0, g_stage_w, g_stage_h, g_bgcolor);
+    /* only the stage shows here: skip what is off it (a level's other rooms,
+     * a menu's pages waiting off stage), or it would all be uploaded */
+    render_set_cull(true, -8, -8, g_stage_w + 8, g_stage_h + 8);
     render_clip(P.root, &M_IDENT);
+    render_set_cull(false, 0, 0, 0, 0);
     gpu_set_view(&ID);
     /* cover what the movie drew outside the stage */
     gpu_rect(0, MIRROR_TOP, mirror_ox, BH, C_BG);
     gpu_rect(BW - mirror_ox, MIRROR_TOP, BW, BH, C_BG);
     gpu_rect(0, 0, BW, MIRROR_TOP, C_HEAD);
-    textb(8, 5, 11, C_ACCENT, "Touch screen");
-    text(84, 6, 10, C_DIM, "tap here, or D-Pad and A on top");
+    if (controls_screen()) {
+        /* the scheme only moves keyboard keys: the buttons stay put */
+        textb(8, 5, 11, C_ACCENT, "Any scheme:");
+        text(76, 6, 10, C_TEXT, "A/B jump, X/Y attack, L/R item box");
+    } else if (gs->label && !strcmp(gs->label, "mapscreen")) {
+        /* the game's own hints name keyboard keys ("press P to save") */
+        textb(8, 5, 11, C_ACCENT, "Map:");
+        text(40, 6, 10, C_TEXT, "A enter   SELECT = P (save)   START pause");
+    } else if (gs->scene == SCENE_LEVEL && gs->paused) {
+        textb(8, 5, 11, C_ACCENT, "Game menu:");
+        text(74, 6, 10, C_TEXT, "D-Pad + A choose   SELECT = P");
+    } else {
+        textb(8, 5, 11, C_ACCENT, "Touch screen");
+        text(84, 6, 10, C_DIM, "tap here, or D-Pad and A on top");
+    }
 }
 
 static void draw_pause(void)
@@ -493,8 +522,63 @@ static void draw_medals(void)
     nav_buttons();
 }
 
+/* the in-level page only changes with its numbers, the fps badge and the
+ * item box: a signature of those. While it holds, the bottom screen is not
+ * drawn at all (1.8 ms a frame on the Old 3DS) and keeps showing its last
+ * image. A change is drawn two frames running, so both framebuffers hold it. */
+static uint32_t sig_mix(uint32_t h, uint32_t v) { return (h ^ v) * 16777619u; }
+
+static uint32_t clip_sig(uint32_t h, const Clip *c, int lvl)
+{
+    h = sig_mix(h, c->ch);
+    h = sig_mix(h, (uint32_t)c->frame);
+    h = sig_mix(h, c->visible);
+    h = sig_mix(h, (uint32_t)(int32_t)(c->m.tx * 4));
+    h = sig_mix(h, (uint32_t)(int32_t)(c->m.ty * 4));
+    h = sig_mix(h, (uint32_t)(int32_t)(c->m.a * 256));
+    if (lvl < 4)
+        for (int i = 0; i < c->nkids; i++)
+            h = clip_sig(h, c->kids[i], lvl + 1);
+    return h;
+}
+
+static uint32_t level_sig(const GameState *gs, float fps)
+{
+    uint32_t h = 2166136261u;
+    h = sig_mix(h, (uint32_t)gs->lives);
+    h = sig_mix(h, (uint32_t)gs->coins);
+    h = sig_mix(h, (uint32_t)gs->starcoins);
+    h = sig_mix(h, (uint32_t)gs->koopalings);
+    h = sig_mix(h, (uint32_t)(uintptr_t)gs->level_name);
+    h = sig_mix(h, (uint32_t)(uintptr_t)gs->world);
+    h = sig_mix(h, (uint32_t)port_medal_count());
+    char v[24];
+    snprintf(v, sizeof v, "%.0f", fps);
+    for (const char *q = v; *q; q++)
+        h = sig_mix(h, (uint8_t)*q);
+    h = sig_mix(h, fps >= 29.0f || fps == 0);
+    Clip *sb = clip_child_by_name(P.root, str_c("sparebox"));
+    if (sb)
+        h = clip_sig(h, sb, 0);
+    return h;
+}
+
 void bottom_draw(const GameState *gs, unsigned cpu_ms, float fps)
 {
+    static uint32_t last_sig;
+    static int fresh;   /* frames still to draw after a change */
+    if (page == PAGE_NONE && !mirror_scene(gs)) {
+        uint32_t sg = level_sig(gs, fps);
+        if (sg != last_sig) {
+            last_sig = sg;
+            fresh = 2;
+        }
+        if (fresh <= 0)
+            return;
+        fresh--;
+    } else {
+        last_sig = 0;   /* another page: draw it, and the level page again after */
+    }
     cur_fps = fps;
     render_set_cull(false, 0, 0, 0, 0);     /* the top screen's: this one shows other parts */
     gpu_begin_screen(1, C_BG, &ID);
@@ -504,7 +588,7 @@ void bottom_draw(const GameState *gs, unsigned cpu_ms, float fps)
         draw_medals();
     else {
         if (mirror_scene(gs))
-            draw_mirror();
+            draw_mirror(gs);
         else
             draw_level(gs);
         if (page == PAGE_PAUSE)

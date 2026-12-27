@@ -212,8 +212,214 @@ class ScriptTable:
                 else:
                     lines.append('L%x:; /* inside an instruction */' % t)
         lines.append('}')
-        self.funcs[idx] = '\n'.join(lines)
+        self.funcs[idx] = '\n'.join(peephole(lines))
         return idx
+
+
+PUSH_STR = re.compile(r'    vm_push_str\(vm, (\d+)\);( /\*.*\*/)?$')
+PUSH_REG = re.compile(r'    vm_push_reg\(vm, (\d+)\);$')
+GETMEM_S = re.compile(r'    vm_getmem_s\(vm, (\d+)\);( /\*.*\*/)?$')
+IF_POP = re.compile(r'    if \(vm_pop_bool\(vm\)\) goto (L[0-9a-f]+);$')
+
+
+def peephole(lines):
+    """Fuse the commonest pairs of ops into one call: a name pushed and at once
+    looked up, a Not that only feeds an If. Same results (vm.c's fused ops fall
+    back to the pair on a full stack); fewer calls and less code, which the
+    3DS's small instruction cache feels. Lines next to each other only, so no
+    branch lands between the two."""
+    out = []
+    i = 0
+    while i < len(lines):
+        a = lines[i]
+        b = lines[i + 1] if i + 1 < len(lines) else ''
+        m = PUSH_STR.match(a)
+        if m and b == '    vm_GetVariable(vm);':
+            out.append('    vm_getvar_s(vm, %s);%s' % (m.group(1), m.group(2) or ''))
+            i += 2
+            continue
+        if m and b == '    vm_GetMember(vm);':
+            out.append('    vm_getmem_s(vm, %s);%s' % (m.group(1), m.group(2) or ''))
+            i += 2
+            continue
+        if m and b == '    vm_CallMethod(vm);':
+            out.append('    vm_callmethod_s(vm, %s);%s' % (m.group(1), m.group(2) or ''))
+            i += 2
+            continue
+        if m and b == '    vm_CallFunction(vm);':
+            out.append('    vm_callfunc_s(vm, %s);%s' % (m.group(1), m.group(2) or ''))
+            i += 2
+            continue
+        m = IF_POP.match(b)
+        if a == '    vm_Not(vm);' and m:
+            out.append('    if (!vm_pop_bool(vm)) goto %s;' % m.group(1))
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    # then a register's member: push_reg(r); getmem_s(s)
+    lines, out, i = out, [], 0
+    while i < len(lines):
+        a = lines[i]
+        b = lines[i + 1] if i + 1 < len(lines) else ''
+        m, g = PUSH_REG.match(a), GETMEM_S.match(b)
+        if m and g:
+            out.append('    vm_getmem_rs(vm, %s, %s);%s' % (m.group(1), g.group(1), g.group(2) or ''))
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return peephole3(out)
+
+
+PUSH_NUM = re.compile(r'    vm_push_num\(vm, ([^)]+)\);$')
+GETVAR_S = re.compile(r'    vm_getvar_s\(vm, (\d+)\);( /\*.*\*/)?$')
+CALLMETHOD_S = re.compile(r'    vm_callmethod_s\(vm, (\d+)\);( /\*.*\*/)?$')
+CALLFUNC_S = re.compile(r'    vm_callfunc_s\(vm, (\d+)\);( /\*.*\*/)?$')
+IF_POP_ANY = re.compile(r'    if \((!?)vm_pop_bool\(vm\)\) goto (L[0-9a-f]+);$')
+CMP_OPS = ('Less2', 'Greater', 'Equals2', 'StrictEquals')
+ARITH_OPS = ('Add2', 'Subtract', 'Multiply')
+
+
+def small_count(lit):
+    """a pushed argument count: a small whole number, as gen writes it"""
+    try:
+        v = float(lit)
+    except ValueError:
+        return None
+    return int(v) if v == int(v) and 0 <= v <= 64 else None
+
+
+def peephole3(lines):
+    """Third round, on the second's output: the && / || tests, a call's
+    argument count pushed with it, a constant operand or an If fused into the
+    comparison or sum it feeds, chains of member reads (x.y, .y.z). Each fused
+    op in vm.c falls back to the original sequence near a full stack."""
+    out = []
+    i = 0
+    n = len(lines)
+    while i < n:
+        a = lines[i]
+        b = lines[i + 1] if i + 1 < n else ''
+        c = lines[i + 2] if i + 2 < n else ''
+        # PushDuplicate; if (!pop_bool) goto L; Pop  ->  && ;  if (pop_bool): ||
+        m = IF_POP_ANY.match(b)
+        if a == '    vm_PushDuplicate(vm);' and m and c == '    vm_Pop(vm);':
+            if m.group(1):
+                out.append('    if (!vm_and_b(vm)) goto %s;' % m.group(2))
+            else:
+                out.append('    if (vm_or_b(vm)) goto %s;' % m.group(2))
+            i += 3
+            continue
+        pn = PUSH_NUM.match(a)
+        if pn:
+            k = small_count(pn.group(1))
+            g, cm = GETVAR_S.match(b), CALLMETHOD_S.match(c)
+            if k is not None and g and cm:
+                out.append('    vm_callmethod_ngs(vm, %d, %s, %s);%s' % (k, g.group(1), cm.group(1), cm.group(2) or ''))
+                i += 3
+                continue
+            cf = CALLFUNC_S.match(b)
+            if k is not None and cf:
+                out.append('    vm_callfunc_ns(vm, %d, %s);%s' % (k, cf.group(1), cf.group(2) or ''))
+                i += 2
+                continue
+            for op in CMP_OPS:
+                if b == '    vm_%s(vm);' % op:
+                    m = IF_POP_ANY.match(c)
+                    if m:
+                        out.append('    if (%svm_%s_nb(vm, %s)) goto %s;' % (m.group(1), op, pn.group(1), m.group(2)))
+                        i += 3
+                    else:
+                        out.append('    vm_%s_n(vm, %s);' % (op, pn.group(1)))
+                        i += 2
+                    break
+            else:
+                for op in ARITH_OPS:
+                    if b == '    vm_%s(vm);' % op:
+                        out.append('    vm_%s_n(vm, %s);' % (op, pn.group(1)))
+                        i += 2
+                        break
+                else:
+                    out.append(a)
+                    i += 1
+            continue
+        m = IF_POP_ANY.match(b)
+        if m and any(a == '    vm_%s(vm);' % op for op in CMP_OPS):
+            op = a.strip()[3:-5]
+            out.append('    if (%svm_%s_b(vm)) goto %s;' % (m.group(1), op, m.group(2)))
+            i += 2
+            continue
+        g, gm = GETVAR_S.match(a), GETMEM_S.match(b)
+        if g and gm:
+            out.append('    vm_getvm_ss(vm, %s, %s);%s%s' % (g.group(1), gm.group(1), g.group(2) or '', gm.group(2) or ''))
+            i += 2
+            continue
+        g = GETMEM_S.match(a)
+        if g and gm:
+            out.append('    vm_getmem_ss(vm, %s, %s);%s%s' % (g.group(1), gm.group(1), g.group(2) or '', gm.group(2) or ''))
+            i += 2
+            continue
+        out.append(a)
+        i += 1
+    return out
+
+
+# ------------------------------------------------------------------ solid edges
+
+PAD = 2     # shapes.render's transparent border, in pixels
+
+
+def solid_edges(rgba, w, h):
+    """Levels are walls of shapes that meet edge to edge (the airship's 30 px
+    planks). Drawn at 0.6x they fall between pixels, and filtering blends each
+    one's edge with its transparent border: the sky shows through as a grid of
+    lines that Flash, drawing them on whole pixels, never had. Where a shape's
+    fill reaches its bounds (a solid edge pixel, nothing drawn in the border),
+    copy that edge into the border and inset the image by the border, so the
+    edge is drawn whole and filtering blends it only with itself. Other edges
+    keep their antialiased border. Returns the new bytes and the insets
+    (left, top, right, bottom)."""
+    if w <= 2 * PAD or h <= 2 * PAD:
+        return rgba, (0, 0, 0, 0)
+    a = memoryview(rgba)[3::4]
+
+    def col(x):
+        return a[x::w]
+
+    def row(y):
+        return a[y * w:(y + 1) * w]
+
+    def solid(line, border):
+        return max(line) >= 192 and all(max(b) == 0 for b in border)
+
+    def colpart(x):
+        return a[PAD * w + x:(h - PAD) * w:w]
+    el = PAD if solid(colpart(PAD), [col(x) for x in range(PAD)]) else 0
+    er = PAD if solid(colpart(w - PAD - 1), [col(x) for x in range(w - PAD, w)]) else 0
+    et = PAD if solid(row(PAD)[PAD:w - PAD], [row(y) for y in range(PAD)]) else 0
+    eb = PAD if solid(row(h - PAD - 1)[PAD:w - PAD], [row(y) for y in range(h - PAD, h)]) else 0
+    if not (el or er or et or eb):
+        return rgba, (0, 0, 0, 0)
+    out = bytearray(rgba)
+    stride = w * 4
+    for y in range(h):
+        o = y * stride
+        if el:
+            px = out[o + PAD * 4:o + PAD * 4 + 4]
+            out[o:o + PAD * 4] = px * PAD
+        if er:
+            px = out[o + (w - PAD - 1) * 4:o + (w - PAD) * 4]
+            out[o + (w - PAD) * 4:o + stride] = px * PAD
+    if et:
+        src = out[PAD * stride:(PAD + 1) * stride]
+        for y in range(PAD):
+            out[y * stride:(y + 1) * stride] = src
+    if eb:
+        src = out[(h - PAD - 1) * stride:(h - PAD) * stride]
+        for y in range(h - PAD, h):
+            out[y * stride:(y + 1) * stride] = src
+    return bytes(out), (el, et, er, eb)
 
 
 # ------------------------------------------------------------------ scale analysis
@@ -512,26 +718,28 @@ def main():
             return first, 0
         surf, ox, oy = render(shape_def, k, swf.chars)
         w, h = surf.get_width(), surf.get_height()
-        rgba = to_rgba_bytes(surf)
+        rgba, edge = solid_edges(to_rgba_bytes(surf), w, h)
         total_px += w * h
         px = 1.0 / k
         # images over TILE are cut in TILE-square tiles, so that only the tiles
         # on screen are drawn and uploaded. Neighbours overlap by 2 pixels and
         # each draws its inner part (insets), so filtering leaves no seams.
+        # A shape's solid outer edges (see solid_edges) are inset by the pad too.
+        el, et, er, eb = edge
         if w <= TILE and h <= TILE:
-            xs, ys = [(0, w, 0, 0)], [(0, h, 0, 0)]
+            xs, ys = [(0, w, el, er)], [(0, h, et, eb)]
         else:
-            def cuts(n):
+            def cuts(n, e0, e1):
                 out, p = [], 0
                 while True:
                     end = min(n, p + TILE)
-                    lo = 0 if p == 0 else 1
-                    hi = 0 if end == n else 1
+                    lo = e0 if p == 0 else 1
+                    hi = e1 if end == n else 1
                     out.append((p, end - p, lo, hi))
                     if end == n:
                         return out
                     p = end - 2
-            xs, ys = cuts(w), cuts(h)
+            xs, ys = cuts(w, el, er), cuts(h, et, eb)
         for ty, th, it, ib in ys:
             for tx, tw, il, ir in xs:
                 rows = b''.join(rgba[((ty + y) * w + tx) * 4:((ty + y) * w + tx + tw) * 4] for y in range(th))

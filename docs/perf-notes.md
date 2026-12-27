@@ -1,0 +1,154 @@
+# Performance notes (Old 3DS)
+
+A running log of what was measured, tried, kept and dropped while getting
+the port to 30 fps on an Old 3DS. Newest sessions at the bottom of each
+section. Hardware tests are numbered hw1, hw2, ... (the log pulled over
+ftpd after each play).
+
+## How to measure
+
+- Device log: `curl -s ftp://$(cat tools/.ftp)/3ds/koopas_revenge_2_3ds/log.txt`
+  - `avg of 150 frames`: phases per frame: pre, scripts, wait (GPU/refresh),
+    top (top screen; "walk alone" = the clip walk with nothing drawn),
+    bottom, end, audio.
+  - `slow frame N`: any frame over 50 ms, with texture uploads.
+  - `scripts by time` (every 300 frames, sampled on 1 frame in 8): the top
+    10 scripts in ms a frame and runs a frame. `fn` = queued handlers.
+- Host: `make -C host -s`, then `build/host/koopa --romfs romfs ...`
+  (`--keys`, `--click`, `--goto F:LABEL[,..]`, `--load-state F:NAME` with
+  `KOOPA_ANYSTATE=1`). `KOOPA_TEXSTAT=1` prints "ticks avg".
+  `KOOPA_SCRIPTPROF=1` times every script.
+- Host profile: run 200000 frames, `sample PID 6 -file samp.txt`, then
+  `python3 tools/perf/tree.py samp.txt FUNC` (self time under FUNC), or
+  `tools/perf/incl.py` (time of each direct child of FUNC).
+- A/B check after any runtime change: `tools/perf/ab.sh OLDBIN OLDROMFS OUT` (OUT absolute; the
+  host states it loads are in `tools/perf/states/`)
+  (19 scenarios incl. airship, 1-1 from a state, save/reload, 15 levels by
+  goto); every scenario must say `same`.
+- The Old 3DS costs ~18x the host's cycles per VM op: the 16 KB L1
+  I-cache and no L2 make code size matter more than op count.
+
+## Budget
+
+30 fps = 33.3 ms a frame for everything (scripts + top + bottom). The
+movie itself runs at 30 fps (the first game was 20).
+
+## What worked (kept)
+
+| Change | Where | Effect |
+|---|---|---|
+| Texture cache / upload fixes, page-turn fixes | gpu.c | intro and tutorial 30 fps (hw2) |
+| Execution-list cache: merge newly inserted clips instead of rebuilding the whole list each pass | player.c `exec_refresh`, `player_note_insert` | host 1-1 ticks 78 -> 63 us |
+| Peephole fusions in the generator (getvar+getmem, getmem+getmem, push_num+compare(+if), and/or with PushDuplicate, push_num+callmethod/callfunc) | tools/gen.py `peephole3`, vm.c `vm_*_ss/_n/_b/_nb` | hot scripts ~22% smaller; host 1-1 63 -> 59 us, airship 93 -> 71 us |
+| One movie tick per frame (no catch-up) | main.c | removed the 66 ms double-tick frames in 1-1 (hw6 -> hw7) |
+| Skip the bottom screen when nothing on it changed | bottom.c `level_sig` | ~1.8 ms saved most frames |
+| Math.abs etc. called directly when Math is the untouched builtin; script functions don't clear 16 argument slots | vm.c `vm_callmethod_ngs`, `call_function` | host 1-1 61 -> 59 us; A/B all same. Targets s208 (enemy()), called 16x per block |
+| No `C3D_FRAME_SYNCDRAW` at frame begin (main loop paces on the refresh already) | gpu.c `gpu_begin_frame` | hw8: to measure. hw7 showed 8-16 ms of `wait` after the scripts on every slow frame: citro3d's FrameSync always waits for the next refresh, so 24 ms scripts + 9 ms draw became 50 ms (20 fps) |
+
+## What didn't work (dropped)
+
+- Inlining VM ops into the generated scripts: ~20% slower on the 3DS
+  (more code, I-cache misses), though faster on the host.
+- `-Os` for the generated scripts: only 5-7% smaller, not worth it.
+- Exec-list rebuild on every insert/remove: sprite ch 65 is re-inserted
+  into ch 66 every frame, so it rebuilt nearly every frame. Replaced with
+  the pending-insert merge.
+- Caching hitTest bounds: left alone, could change results.
+
+## Scripts analyzed
+
+- **s209**: block enterFrame (sprite 22). Per block on screen: culls by
+  `|_parent._parent.xcam - _parent._x| - xsize < 640` (and y < 490), then
+  hitTest against koopa.hit, rush, mushroom, thunder1/2, and calls
+  `enemy(_root.level.enemyN)` (s208) for N = 1..15 plus `tossed`.
+  hw7: 7-9 ms a frame at 50-53 runs in 1-1 (~170 us a block), 4-7 ms in
+  1-2. Host profile: ~42% of its time is name lookup (get_variable,
+  clip_get_member, member_get, props_get, clip_child_by_name).
+- **s208**: `function enemy(e)`: `|e._x - _x| < xsize+60 && |e._y - _y| <
+  ysize+60` then foot/hit tests. Usually fails the first test.
+- **s219**: block cull/hit enterFrame (ch 21): 1-6.5 ms, 17-40 runs.
+  Biggest in 1-2.
+- **s1361**: the player, ~1 ms. **s413**, **s1405**, **s1611**, **s1581**:
+  0.3-1.4 ms each.
+
+## Hardware results
+
+| Test | Build change | Result |
+|---|---|---|
+| hw5 | exec cache + fusions | airship 20, 1-1 20-30, map 30 |
+| hw6 | (same) | 1-1 26-28, sprinting dips to 20 |
+| hw8 | no SYNCDRAW, Math/call shortcuts, savestate buffer fix | 1-1, 1-2, tutorial ~30 (rarely < 28); wait 0 in play; slow frames only on area loads (texture uploads) and rare 60-100 ms script frames. Heap free in levels ~10.4 MB + ~1 MB: confirms the 16 MB load buffer could never be had. Savestate save+load in 1-2 worked |
+| hw9 | room-edge bars | 1-1, 1-2 (both exits), airship: 30 fps almost throughout (a few 300-frame windows at 26-28, one area load window at 13-18). Edge bars right. Long pauses fine (pause frames 6-7 ms). Two savestates saved and loaded. The ~20 fps at a level's start is texture streaming: frames 216-228 each upload 512 KB (30 ms of top). No crash, heap steady at ~11.1 MB + 0.2-1.5 MB |
+| hw7 | one tick per frame, bottom skip, levelplace fix | 1-1 mostly 28-30; 1-2 ~20-24; airship 20 when sprinting. Scripts 1-1 ~23 ms, top 9; 1-2 scripts 24, top 5. wait 8-16 ms on slow frames (see SYNCDRAW) |
+
+## Bugs found along the way
+
+- Duplicate clip at a timeline depth: a stale detached `levelplace` was
+  left beside a new one (create_from_op did not replace a swapDepths'd
+  clip). Caused the level-select soft-lock. Fixed in clip.c.
+- Level select from inside a level: now goes level -> map -> level with
+  the game's own wipe (port.c `port_goto_label`, `port_frame`).
+- Savestates are refused across builds by design (build signature).
+- Savestate load failed in big levels even on the same build (hw7: saved in
+  1-2 with 1410-2170 clips, load said "older version?"). state_load asked
+  malloc for a fixed 16 MB buffer, which an Old 3DS couldn't give mid-level;
+  it failed silently and the toast guessed. Now the buffer is the file's
+  size (`plat_save_size`), every failure is logged, and the toast says the
+  real reason (`g_state_error`). The periodic log line now shows heap free.
+
+## Widescreen room edges
+
+The game clamps its camera so the stage's edge meets `level.left - 5` /
+`level.right + 5`. The wider 3DS view (about 58 stage px a side) showed past
+those walls: wall art, the next room, the music room's box 76. Now
+`port_room_edges` covers the margin past them with the pillarbox colour
+(never the stage itself; not on the world map). Drawing only, no game change.
+
+## The wipe in widescreen
+
+The game's wipe (`_root.wipes`, the triangles between the map and a level)
+covers its 550 px stage, so in widescreen the margins showed the map or the
+level during it (hw9). `port_set_top_filter` now gives that one clip an extra
+sideways stretch (`render_set_stretch`, in its usual place among the clips) to
+the width of the top screen, as the wipe covers the whole window in Flash.
+Drawing only: in the A/B only the draw hashes of the 33 wipe frames differ.
+
+## Open items
+
+- Single frames with 65-106 ms of scripts every ~20 s in levels (hw7
+  frames 1102, 2446, 2716, 2955, 3133): not yet identified (an enemy
+  spawn? a room's attachMovie burst?).
+- Room-entry hitches: texture uploads of 1-3.7 MB (100-360 ms). Could
+  pre-upload a level's textures behind the wipe.
+- `call to undefined function behead` (clip ch 21, the airship/hub, root
+  frame 3): logged 40x then silenced. Check whether the original has it
+  too (likely a function defined on a frame never reached).
+- hitTest recomputes the bounds of `this` for each of ~5 tests per
+  block per frame; a cache would need exact invalidation.
+- s219 (1-2's block type) has the same shape as s209: cull, hitTests,
+  enemy() calls.
+
+## All-levels sweep (host, 2026-12-26)
+
+From hw.state, `--goto 300:LABEL`, hold right from 350; per-frame script
+time (`KOOPA_TICKS=1`), median over frames 360-650 while still in the level
+(the start area only). All 32 levels load and draw. 1-1's start (95 us)
+runs ~30 fps on the Old 3DS; starts heavier than that, to check on hardware:
+w3sp Red Switch Palace 158 us, w3l3 Confining Currents 115, w4l3 Snow Day
+115, w4sp Blue Switch Palace 111, w5l3 Castle Mario 104. Scripts only (no
+drawing); a mid-level area can be heavier than its start (1-2 is 42 us at
+the start, its busiest part was the heavy one on hardware).
+
+The music room (airship door under the note sign, `--keys
+"220:right,300:left,318:none,328:up,348:none,420:right+ka"` from hw.state)
+ends at box 75; box 76 is past the wall, now covered.
+
+`call to undefined function showdigits` / `behead`: the game calls them from
+a load handler before the enterFrame handler that defines them has run.
+Flash ignores such calls too: same behaviour, log noise only.
+
+`call to undefined function enemy (in clip ch 21, ...)` (hw9, 1-1, 15 at a
+time): a block (s219) calls `hit.bump(0)`, the bump breaks the block and its
+inner clip is removed in the middle of its own enterFrame; lookups on a dead
+clip find nothing (vm.c `get_variable` checks `alive`), so its enemy() calls
+for the rest of that frame are skipped. The block is gone: no game effect.

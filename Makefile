@@ -104,6 +104,13 @@ else
 
 DEPENDS	:=	$(OFILES:.o=.d)
 
+# The runtime is built for link-time optimization, so its small helpers (value
+# conversions, name lookups) inline across files. The generated scripts are
+# not: inlining into them made the 3DS slower (its instruction cache is small).
+LTO_OFILES	:=	vm.o value.o clip.o obj.o builtins.o player.o render.o text.o pak.o state.o port.o
+$(LTO_OFILES) : CFLAGS += -flto
+LDFLAGS	+=	-flto -O2
+
 $(OUTPUT).3dsx	:	$(OUTPUT).elf $(_3DSXDEPS)
 $(OFILES_SOURCES) : $(HFILES)
 

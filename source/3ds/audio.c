@@ -2,7 +2,11 @@
  * Channel 0 streams the music (Ogg Vorbis, decoded with stb_vorbis as it plays,
  * looping as the movie asks); channels 1-15 play the effects, which are loaded
  * into linear memory once. Flash's event sounds keep playing when their clip
- * goes away; stopAllSounds() stops everything. */
+ * goes away; stopAllSounds() stops everything.
+ *
+ * The music is decoded on the system core (core 1) when the system lends it:
+ * Vorbis costs ~1.5 ms a frame, which the game's core can use. Every use of
+ * the decoder holds mlock. Without core 1, audio_update decodes as before. */
 #include <3ds.h>
 #include <stdlib.h>
 #include <string.h>
@@ -36,6 +40,40 @@ static int16_t *mbuf;
 static bool music_on = true;
 static float volume_music = 1.0f, volume_sfx = 1.0f;
 
+static LightLock mlock;
+static Thread dec_thread;
+static volatile bool dec_run;
+
+static void refill(void);
+
+/* the decoder thread: tops up the music buffers the DSP has played. Three
+ * buffers of 4096 samples hold ~0.25 s, so waking every 20 ms is plenty */
+static void music_thread(void *arg)
+{
+    (void)arg;
+    while (dec_run) {
+        LightLock_Lock(&mlock);
+        refill();
+        LightLock_Unlock(&mlock);
+        svcSleepThread(20 * 1000000LL);
+    }
+}
+
+static void start_music_thread(void)
+{
+    /* Old 3DS: core 1 belongs to the system until the app asks for a share */
+    if (R_FAILED(APT_SetAppCpuTimeLimit(30)))
+        return;
+    s32 prio = 0x30;
+    svcGetThreadPriority(&prio, CUR_THREAD_HANDLE);
+    dec_run = true;
+    /* above the main thread, so a refill is never late; it sleeps between */
+    dec_thread = threadCreate(music_thread, NULL, 64 * 1024, prio > 0x18 ? prio - 1 : prio, 1, false);
+    if (!dec_thread)
+        dec_run = false;
+    plat_log("music decoding on %s", dec_thread ? "core 1" : "core 0 (core 1 unavailable)");
+}
+
 bool audio_init(void)
 {
     if (R_FAILED(ndspInit()))
@@ -64,6 +102,8 @@ bool audio_init(void)
         ndspChnSetFormat(c, NDSP_FORMAT_MONO_PCM16);
         ch_sound[c] = -1;
     }
+    LightLock_Init(&mlock);
+    start_music_thread();
     return true;
 }
 
@@ -71,6 +111,12 @@ void audio_exit(void)
 {
     if (!ok)
         return;
+    if (dec_thread) {
+        dec_run = false;
+        threadJoin(dec_thread, U64_MAX);
+        threadFree(dec_thread);
+        dec_thread = NULL;
+    }
     ndspExit();
     if (music_vorb)
         stb_vorbis_close(music_vorb);
@@ -139,13 +185,20 @@ static void music_start(int si, int loops)
         music_fill(&mwb[i], mbuf + i * MBUF_SAMPLES);
 }
 
-void audio_update(void)
+static void refill(void)
 {
-    if (!ok || !music_vorb)
+    if (!music_vorb)
         return;
     for (int i = 0; i < NMBUF; i++)
         if (mwb[i].status == NDSP_WBUF_DONE)
             music_fill(&mwb[i], mbuf + i * MBUF_SAMPLES);
+}
+
+void audio_update(void)
+{
+    if (!ok || dec_thread)
+        return;
+    refill();
 }
 
 void plat_sound_start(int ch, const FlSoundStart *st)
@@ -155,8 +208,11 @@ void plat_sound_start(int ch, const FlSoundStart *st)
     int si = g_chars[ch].idx;
     const FlSound *s = &g_sounds[si];
     if (st->stop) {
-        if (si == music_sound)
+        if (si == music_sound) {
+            LightLock_Lock(&mlock);
             music_stop();
+            LightLock_Unlock(&mlock);
+        }
         for (int c = SFX_FIRST; c <= SFX_LAST; c++)
             if (ch_sound[c] == si) {
                 ndspChnWaveBufClear(c);
@@ -165,7 +221,9 @@ void plat_sound_start(int ch, const FlSoundStart *st)
         return;
     }
     if (s->music) {
+        LightLock_Lock(&mlock);
         music_start(si, st->loops);
+        LightLock_Unlock(&mlock);
         return;
     }
     if (!sfx[si])
@@ -192,7 +250,9 @@ void plat_sound_stop_all(void)
 {
     if (!ok)
         return;
+    LightLock_Lock(&mlock);
     music_stop();
+    LightLock_Unlock(&mlock);
     for (int c = SFX_FIRST; c <= SFX_LAST; c++) {
         ndspChnWaveBufClear(c);
         ch_sound[c] = -1;
@@ -201,15 +261,26 @@ void plat_sound_stop_all(void)
 
 int audio_music(int *loops)
 {
+    if (!ok) {
+        *loops = 0;
+        return -1;
+    }
+    LightLock_Lock(&mlock);
     *loops = music_loops;
-    return music_vorb ? music_sound : -1;
+    int si = music_vorb ? music_sound : -1;
+    LightLock_Unlock(&mlock);
+    return si;
 }
 
 void audio_music_restart(int si, int loops)
 {
+    if (!ok)
+        return;
+    LightLock_Lock(&mlock);
     music_stop();
     if (si >= 0 && g_sounds[si].music)   /* si comes from this build: the state checks it */
         music_start(si, loops);
+    LightLock_Unlock(&mlock);
 }
 
 void audio_set_music(bool on)
