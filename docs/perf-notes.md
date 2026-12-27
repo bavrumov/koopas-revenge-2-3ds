@@ -105,6 +105,16 @@ movie itself runs at 30 fps (the first game was 20).
   2. The DSP memory was mapped read-only (`0x1FF00000-0x1FF7FFFF:r`):
      `ndspInit` writes to it and took a permission data abort in our own
      process. Fix: map it read-write.
+  3. (1.0.1) That read-write mapping sat under `MemoryMapping`, which the
+     kernel maps cached. ndsp polls the DSP's state in that memory, so it
+     saw music buffers finish late and in bursts: the music stuttered from
+     the title screen, stopped for good after sleep, and the quit froze in
+     `ndspExit`. Found in the first game (AKR1 1.1.4) by logging each
+     buffer's time from queued to done: one every 371 ms from the Homebrew
+     Launcher, two or three at once from the HOME Menu. Fix: list it under
+     `IORegisterMapping` (uncached), as ftpd's `.cia` does. In the built
+     exheader, its end descriptor reads `ff81ff80` (the static, cached
+     mapping read `ff91ff80`).
   A first guess (the 8 MB code failing to decompress) was wrong: the panic
   stub sits after the decompressor but is shared by every check. To read a
   loader dump: pull `boot.firm`, extract and BLZ-decompress the loader's
