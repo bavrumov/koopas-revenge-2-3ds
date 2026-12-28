@@ -41,10 +41,8 @@ static inline Value pop(Vm *vm)
 static Str *k_root, *k_level0, *k_this, *k_parent, *k_global, *k_arguments, *k_super,
     *k_prototype, *k_constructor, *k_onEnterFrame, *k_length, *k_callee;
 
-static void init_keys(void)
+static void init_keys_now(void)
 {
-    if (k_root)
-        return;
     k_root = str_c("_root");
     k_level0 = str_c("_level0");
     k_this = str_c("this");
@@ -57,6 +55,13 @@ static void init_keys(void)
     k_onEnterFrame = str_c("onEnterFrame");
     k_length = str_c("length");
     k_callee = str_c("callee");
+}
+
+/* on every lookup: only the first one makes the keys */
+static inline void init_keys(void)
+{
+    if (__builtin_expect(!k_root, 0))
+        init_keys_now();
 }
 
 #ifdef KOOPA_HOST
