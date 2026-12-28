@@ -274,6 +274,24 @@ static void os(Vm *vm, Own *o, int k, Value v)
 
 static inline void own_drop(Own *o) { memset(o->ok, 0, sizeof o->ok); }
 
+/* _parent.gotoAndStop(frame) when the parent already shows that frame: the
+ * built-in only stops it (clip_goto returns before any change), so do just
+ * that and say no game code ran; false means make the real call */
+static bool goto_same(Value par, int frame)
+{
+    Clip *c = to_clip(par);
+    if (!c || c->type != DO_SPRITE || c->nframes == 0)
+        return false;
+    Str *name = S(71);
+    if (name->onclip && props_get(&c->vars, name)) /* its own gotoAndStop */
+        return false;
+    int t = frame < 1 ? 1 : frame > c->nframes ? c->nframes : frame;
+    if (t != c->frame)
+        return false;
+    c->playing = false;
+    return true;
+}
+
 static void n3414(Vm *vm)
 {
     if (to_bool(gm(gv(vm, 32), 180))) /* _root.gamepause */
@@ -306,7 +324,7 @@ static void n3414(Vm *vm)
     else if (!to_bool(og(vm, &o, V_TOUCH)))
         frame = 1;
     Value koopa2 = koopa;
-    if (frame) {
+    if (frame && !goto_same(par, frame)) {
         Value a = v_num(frame);
         vm_method(par, S(71), 1, &a); /* _parent.gotoAndStop */
         own_drop(&o);
