@@ -514,6 +514,16 @@ struct Vm {
 void vm_run(int script, Clip *self);
 Value vm_call(Value fn, Value thisv, int nargs, const Value *args);
 Value vm_call_method(Value obj, Str *name, int nargs, const Value *args);
+/* native stand-ins for scripts, and what they need (vm.c) */
+void vm_set_native(int script, FlScript f);
+Value vm_get_var(Vm *vm, Str *name);
+Value vm_get_mem(Value o, Str *name);
+void vm_set_var(Vm *vm, Str *name, Value v);
+void vm_set_mem(Value o, Str *name, Value v);
+Value vm_less(Value a, Value b);
+bool vm_eq(Value a, Value b);
+Value vm_add2(Value a, Value b);
+Value vm_method(Value o, Str *name, int n, const Value *a);
 
 void vm_push_num(Vm *vm, double n);
 void vm_push_str(Vm *vm, int s);

@@ -87,9 +87,25 @@ void sprof_add(int idx, uint32_t t)
 }
 #endif
 
+/* Hand-written equivalents of a few hot scripts (port.c registers them,
+ * after checking they belong where it expects): same reads, writes and calls
+ * in the same order, with the repeated lookups done once */
+static FlScript *natives;
+
+void vm_set_native(int script, FlScript f)
+{
+    if (script < 0 || script >= g_nscripts)
+        return;
+    if (!natives)
+        natives = calloc(g_nscripts, sizeof *natives);
+    if (natives)
+        natives[script] = f;
+}
+
 void vm_run(int script, Clip *self)
 {
     init_keys();
+    const FlScript run = natives && natives[script] ? natives[script] : g_scripts[script];
     Vm vm;
     vm.thisv = v_clip(self);
     vm.target = vm.orig = self;
@@ -110,7 +126,7 @@ void vm_run(int script, Clip *self)
     if (prof) {
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
-        g_scripts[script](&vm);
+        run(&vm);
         clock_gettime(CLOCK_MONOTONIC, &b);
         g_script_us[script] += (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
         g_script_n[script]++;
@@ -120,11 +136,11 @@ void vm_run(int script, Clip *self)
 #ifdef __3DS__
     if (g_sprof_on) {
         u64 a = svcGetSystemTick();
-        g_scripts[script](&vm);
+        run(&vm);
         sprof_add(script, (uint32_t)(svcGetSystemTick() - a));
     } else
 #endif
-    g_scripts[script](&vm);
+    run(&vm);
     g_gc_locked = false;
 }
 
@@ -1513,4 +1529,56 @@ void vm_GetURL2(Vm *vm)
     Value t = pop(vm);
     Value u = pop(vm);
     plat_log("getURL %s (%s): not on the 3DS", to_str(u)->s, to_str(t)->s);
+}
+
+/* ------------------------------------------------------------------ for native scripts */
+
+/* what GetVariable, GetMember (a name), SetVariable, SetMember (a name),
+ * Less2, Equals2 and Add2 do, for the hand-written scripts */
+Value vm_get_var(Vm *vm, Str *name)
+{
+    /* an event script has no locals: a variable of its own clip is where
+     * get_variable finds it first, unless the name is one it answers itself */
+    if (!vm->act && !vm->scope && name->onclip && vm->target && vm->target->alive) {
+        init_keys();
+        if (name != k_this && name != k_root && name != k_level0 && name != k_global && name != k_arguments) {
+            Value *v = props_get(&vm->target->vars, name);
+            if (v)
+                return *v;
+        }
+    }
+    return get_variable(vm, name, NULL);
+}
+Value vm_get_mem(Value o, Str *name) { return member_get(o, name); }
+void vm_set_var(Vm *vm, Str *name, Value v)
+{
+    /* the same for a variable the clip already has: set_variable would find
+     * no local and set it on the clip */
+    if (!vm->act && !vm->scope && name->onclip && name->pid < 0 && vm->target && !is_path(name)) {
+        Value *lv = props_get(&vm->target->vars, name);
+        if (lv) {
+            *lv = v;
+            return;
+        }
+    }
+    set_variable(vm, name, v);
+}
+void vm_set_mem(Value o, Str *name, Value v) { member_set(o, name, v); }
+Value vm_less(Value a, Value b) { return abstract_less(a, b); }
+bool vm_eq(Value a, Value b) { return abstract_eq(a, b); }
+Value vm_add2(Value a, Value b)
+{
+    a = to_prim(a);
+    b = to_prim(b);
+    if (a.t == V_STR || b.t == V_STR)
+        return v_str(str_cat(to_str(a), to_str(b)));
+    return v_num(to_num(a) + to_num(b));
+}
+/* obj.name(args) as CallMethod does it: n arguments, the rest undefined */
+Value vm_method(Value o, Str *name, int n, const Value *a)
+{
+    Value args[MAXARGS];
+    for (int i = 0; i < MAXARGS; i++)
+        args[i] = i < n ? a[i] : v_undef();
+    return vm_call_method(o, name, n, args);
 }

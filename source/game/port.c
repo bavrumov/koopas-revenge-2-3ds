@@ -38,6 +38,7 @@ void port_init(void)
     s_level = str_c("level");
     s_player = str_c("player");
     find_chars();
+    fast_scripts_init();
 }
 
 static const char *root_label(int *frame_out)
