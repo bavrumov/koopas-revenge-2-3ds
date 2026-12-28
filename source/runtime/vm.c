@@ -666,7 +666,7 @@ Value vm_call(Value fv, Value thisv, int nargs, const Value *args)
         }
     }
     call_depth++;
-    g_scripts[fi->script](&vm);
+    (natives && natives[fi->script] ? natives[fi->script] : g_scripts[fi->script])(&vm);
     call_depth--;
     return vm.ret;
 }
@@ -827,13 +827,15 @@ void vm_callmethod_s(Vm *vm, int s)
 
 /* push_num(n); getvar_s(a); callmethod_s(s), fused: obj.method(...) with n
  * arguments, as in Math.abs(x) */
-void vm_callmethod_ngs(Vm *vm, int n, int a, int s)
+/* returns whether it was one of Math's own functions (which change no
+ * variable or clip) */
+static bool callmethod_ngs(Vm *vm, int n, int a, int s)
 {
     if (vm->sp + 2 >= VM_STACK) {
         vm_push_num(vm, n);
         vm_getvar_s(vm, a);
         vm_callmethod_s(vm, s);
-        return;
+        return false;
     }
     Value o = get_variable(vm, g_str[a], NULL);
     if (o.t == V_OBJ && o.u.o->kind == OBJ_MATH && n >= 0 && n <= 2) {
@@ -856,10 +858,34 @@ void vm_callmethod_ngs(Vm *vm, int n, int a, int s)
                 args[i] = pop(vm);
             bool handled = false;
             push(vm, builtin_call(name->bid, o, n, args, &handled));
-            return;
+            return true;
         }
     }
     call_method_on(vm, o, n, v_str(g_str[s]));
+    return false;
+}
+
+void vm_callmethod_ngs(Vm *vm, int n, int a, int s) { callmethod_ngs(vm, n, a, s); }
+bool vm_callmethod_ngs_p(Vm *vm, int n, int a, int s) { return callmethod_ngs(vm, n, a, s); }
+
+/* vm_callmethod_s, and whether the call was the builtin hitTest on a clip
+ * (or a method of nothing): calls that change no variable or clip */
+bool vm_callmethod_s_p(Vm *vm, int s)
+{
+    bool pure = false;
+    Str *name = g_str[s];
+    if (name->bid == B_hitTest && vm->sp >= 2 && vm->sp < VM_STACK) {
+        Value o = vm->stack[vm->sp - 1];
+        if (o.t == V_UNDEF || o.t == V_NULL)
+            pure = true;
+        else if (o.t == V_CLIP) {
+            Clip *c = to_clip(o);
+            Value *own = c && name->onclip ? props_get(&c->vars, name) : NULL;
+            pure = !(own && own->t == V_OBJ);
+        }
+    }
+    vm_callmethod_s(vm, s);
+    return pure;
 }
 
 /* push_num(n); callfunc_s(s), fused */

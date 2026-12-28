@@ -547,6 +547,8 @@ void vm_callfunc_s(Vm *vm, int s);
 /* more fused sequences (tools/gen.py peephole) */
 void vm_callmethod_ngs(Vm *vm, int n, int a, int s);
 void vm_callfunc_ns(Vm *vm, int n, int s);
+bool vm_callmethod_ngs_p(Vm *vm, int n, int a, int s);
+bool vm_callmethod_s_p(Vm *vm, int s);
 void vm_getvm_ss(Vm *vm, int a, int b);
 void vm_getmem_ss(Vm *vm, int a, int b);
 bool vm_and_b(Vm *vm);

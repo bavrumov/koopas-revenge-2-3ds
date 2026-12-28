@@ -11,6 +11,7 @@
  * fast_scripts_init registers them only when the movie is the one they were
  * written for: the scripts sit where expected and the strings they name are
  * the expected ones. */
+#include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 
@@ -291,6 +292,169 @@ static void n3414(Vm *vm)
         sm(koopa2, 167, vm_add2(gm(koopa2, 167), gv(vm, 221)));
 }
 
+/* ------------------------------------------------------------------
+ * s7091: a raindrop (sprite 7587, depth 1, enterFrame): falls by its
+ * scrollscale, follows the level sideways, wraps at 400 px, and is made
+ * anew (newflake) below 450. The rain is only scenery: one drop in four
+ * (by a fixed hash of its clip) is kept hidden and still, to spare the
+ * Old 3DS; the rest do what the script does. */
+static bool drop_skipped(const Clip *c)
+{
+#ifdef KOOPA_HOST
+    static int all = -1;
+    if (all < 0)
+        all = getenv("KOOPA_RAINALL") != NULL; /* every drop, for the A/B */
+    if (all)
+        return false;
+#endif
+    return ((c->idx * 2654435761u) >> 30) == 0;
+}
+
+static void n7091(Vm *vm)
+{
+    if (to_bool(gm(gv(vm, 32), 180))) /* _root.gamepause */
+        return;
+    Clip *self = vm->target;
+    if (self && drop_skipped(self)) {
+        clip_set_prop(self, 7, v_bool(false)); /* _visible */
+        return;
+    }
+    if (to_bool(gv(vm, 2223))) { /* delay: wait hidden */
+        sv(vm, 2223, v_num(to_num(gv(vm, 2223)) - 1));
+        if (self)
+            clip_set_prop(self, 7, v_bool(false));
+        return;
+    }
+    Value par = gv(vm, 585);
+    sm(par, 167, vm_add2(gm(par, 167), v_num(to_num(gv(vm, 2220)) * 25))); /* _y += scrollscale*25 */
+    if (lt(v_num(450), gm(gv(vm, 585), 167))) {
+        vm_callfunc_ns(vm, 0, 2224); /* newflake() */
+        vm->sp--;
+    }
+    par = gv(vm, 585);
+    sm(par, 171, vm_add2(v_num(to_num(gm(gm(gv(vm, 32), 184), 171)) * to_num(gv(vm, 2220))), gv(vm, 2222))); /* level._x*scrollscale + xoffset */
+    while (lt(v_num(400), gm(gv(vm, 585), 171)))
+        sm(gv(vm, 585), 171, v_num(to_num(gm(gv(vm, 585), 171)) - 400));
+    while (lt(gm(gv(vm, 585), 171), v_num(-0.0)))
+        sm(gv(vm, 585), 171, vm_add2(gm(gv(vm, 585), 171), v_num(400)));
+    if (self)
+        clip_set_prop(self, 7, v_bool(true));
+}
+
+/* ------------------------------------------------------------------
+ * The blocks' enemy(e) calls (fast_gen.c): a block calls enemy() for each
+ * of 15 enemy slots every frame, and most calls do nothing: the enemy isn't
+ * there, or is far away. When the function is still the one the block made
+ * (s208 or s218), its first test is done here, as it does it; if that test
+ * fails, the call would have changed nothing and returned undefined, so it
+ * is not made. Returns true when it stood in for the call (the argument
+ * replaced by the undefined result, as the call leaves it). */
+#ifdef KOOPA_HOST
+int fg_checking = -1; /* KOOPA_FGCHECK: make the call anyway, and see that it did nothing */
+int fg_passed, fg_pending;
+long fg_skips, fg_wrong;
+/* after the call fg_enemy let through to be checked */
+void fg_after(void)
+{
+    if (fg_pending && fg_passed)
+        fg_wrong++;
+    fg_pending = 0;
+}
+__attribute__((destructor)) static void fg_report(void)
+{
+    if (fg_checking > 0)
+        fprintf(stderr, "fgcheck enemy: %ld calls it would skip, %ld of them did something\n", fg_skips, fg_wrong);
+}
+#endif
+
+static bool math_abs_is_builtin(Vm *vm, Value *math)
+{
+    Value o = gv(vm, 34); /* Math */
+    if (o.t != V_OBJ || o.u.o->kind != OBJ_MATH)
+        return false;
+    for (Obj *p = o.u.o; p; p = p->proto) {
+        if (props_get(&p->props, S(177))) /* a script's own Math.abs */
+            return false;
+        if (p->proto == p)
+            break;
+    }
+    *math = o;
+    return true;
+}
+
+/* Math.abs(x), as vm_callmethod_ngs calls the builtin */
+static Value builtin_abs(Value math, Value x)
+{
+    bool handled = false;
+    return builtin_call(S(177)->bid, math, 1, &x, &handled);
+}
+
+static bool enemy_noop(Vm *vm, int script, Value e)
+{
+    Clip *t = vm->target;
+    if (!t || !t->alive || vm->act || vm->scope || *vm_call_depth() > 120)
+        return false;
+    Value *f = S(583)->onclip ? props_get(&t->vars, S(583)) : NULL;
+    if (!f || f->t != V_OBJ || f->u.o->kind != OBJ_FUNC || f->u.o->u.fn.scope)
+        return false;
+    const FlFunc *fi = &g_funcs[f->u.o->u.fn.fi];
+    if (fi->script != script || !fi->df2 || fi->flags != 0xA9 || fi->nparams < 1 || g_params[fi->param_first].reg != 3)
+        return false;
+    Clip *base = P.pool[f->u.o->u.fn.base_idx];
+    if (base != t || base->gen != f->u.o->u.fn.base_gen)
+        return false;
+    Value reg2 = t->parent ? v_clip(t->parent) : v_undef();  /* reg2: _parent */
+    if (script == 208) {
+        /* Math.abs(reg2._x - e._x) < reg2._xscale*0.15 + 60 && (the same in y) */
+        Value math;
+        if (!math_abs_is_builtin(vm, &math))
+            return false;
+        Value dx = builtin_abs(math, v_num(to_num(gm(reg2, 171)) - to_num(gm(e, 171))));
+        Value lx = vm_add2(v_num(to_num(gm(reg2, 181)) * 0.15), v_num(60));
+        if (!lt(dx, lx))
+            return true;
+        Value dy = builtin_abs(math, v_num(to_num(gm(reg2, 167)) - to_num(gm(e, 167))));
+        Value ly = vm_add2(v_num(to_num(gm(reg2, 183)) * 0.15), v_num(60));
+        return !lt(dy, ly);
+    }
+    if (script == 218) {
+        /* e.foot.hitTest(this) */
+        Value foot = gm(e, 579);
+        if (foot.t == V_UNDEF || foot.t == V_NULL)
+            return true;
+        if (foot.t != V_CLIP)
+            return false;
+        Clip *c = to_clip(foot);
+        if (!c)
+            return true;
+        Value *own = S(306)->onclip ? props_get(&c->vars, S(306)) : NULL;
+        if (own && own->t == V_OBJ)
+            return false;
+        return !clip_hittest(c, t); /* reg1, this, is the block */
+    }
+    return false;
+}
+
+bool fg_enemy(Vm *vm, int script)
+{
+    if (vm->sp < 1 || vm->sp >= VM_STACK)
+        return false;
+    if (!enemy_noop(vm, script, vm->stack[vm->sp - 1]))
+        return false;
+#ifdef KOOPA_HOST
+    if (fg_checking < 0)
+        fg_checking = getenv("KOOPA_FGCHECK") != NULL;
+    if (fg_checking) {
+        fg_passed = 0;
+        fg_pending = 1;
+        fg_skips++;
+        return false; /* make the call: fast_gen.c's copy sets fg_passed past its first test */
+    }
+#endif
+    vm->stack[vm->sp - 1] = v_undef();
+    return true;
+}
+
 /* ------------------------------------------------------------------ registration */
 
 /* the strings the stand-ins name, by index, as this movie's table has them */
@@ -299,7 +463,7 @@ static const struct {
     const char *s;
 } names[] = {
     {32, "_root"}, {34, "Math"}, {71, "gotoAndStop"}, {167, "_y"}, {171, "_x"}, {177, "abs"}, {180, "gamepause"},
-    {181, "_xscale"}, {184, "level"}, {186, "movement"}, {187, "standard"}, {188, "air"}, {194, "groundshake"},
+    {181, "_xscale"}, {183, "_yscale"}, {184, "level"}, {186, "movement"}, {187, "standard"}, {188, "air"}, {194, "groundshake"},
     {221, "yspeed"}, {248, "enemy1"}, {252, "enemy2"}, {253, "enemy3"}, {254, "enemy4"}, {255, "enemy5"},
     {256, "enemy6"}, {257, "enemy7"}, {258, "enemy8"}, {259, "enemy9"}, {260, "enemy10"}, {261, "enemy11"},
     {262, "enemy12"}, {263, "enemy13"}, {264, "enemy14"}, {265, "enemy15"}, {249, "hit"}, {285, "fall"},
@@ -308,7 +472,7 @@ static const struct {
     {592, "thwomp"}, {593, "gotoAndPlay"}, {595, "ladder"}, {604, "mushroom"}, {605, "up1"}, {606, "starman"},
     {607, "bounce"}, {608, "fireball1"}, {609, "thrown"}, {611, "fireball2"}, {683, "touch"}, {706, "ymax"},
     {707, "origx"}, {708, "origy"}, {949, "stepping"}, {952, "pull"}, {1159, "nocull"}, {1435, "x"},
-    {1471, "fallready"},
+    {1471, "fallready"}, {2220, "scrollscale"}, {2222, "xoffset"}, {2223, "delay"}, {2224, "newflake"},
 };
 
 /* whether sprite `ch`'s first frame places a clip at `depth` whose events
@@ -338,6 +502,22 @@ static bool placed_with(int ch, int depth, int load, int enter)
     return false;
 }
 
+/* tools/fastgen.py's copies (source/gen/fast_gen.c) */
+struct FgEntry {
+    int script;
+    FlScript fn;
+};
+extern const struct FgEntry g_fg[];
+extern const int g_nfg;
+
+static bool is_func_body(int script, int name)
+{
+    for (int i = 0; i < g_nfuncs; i++)
+        if (g_funcs[i].script == script)
+            return g_funcs[i].name == name;
+    return false;
+}
+
 void fast_scripts_init(void)
 {
 #ifdef KOOPA_HOST
@@ -360,6 +540,18 @@ void fast_scripts_init(void)
         vm_set_native(2338, n2338);
     else
         plat_log("fast scripts: s2338 not where expected");
+    /* the blocks (sprites 22 and 50) and the enemy() each defines */
+    bool blocks = placed_with(22, 1, 207, 209) && placed_with(50, 1, 217, 219) && is_func_body(208, 583) &&
+                  is_func_body(218, 583);
+    if (blocks)
+        for (int i = 0; i < g_nfg; i++)
+            vm_set_native(g_fg[i].script, g_fg[i].fn);
+    else
+        plat_log("fast scripts: the blocks' scripts are not where expected");
+    if (placed_with(7587, 1, 7089, 7091))
+        vm_set_native(7091, n7091);
+    else
+        plat_log("fast scripts: s7091 not where expected");
     if (placed_with(4457, 5, 3412, 3414))
         vm_set_native(3414, n3414);
     else
