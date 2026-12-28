@@ -36,16 +36,87 @@ static Value math_abs(Vm *vm, Value x)
 /* obj.hitTest(arg) */
 static inline bool hit_test(Value obj, Value arg) { return to_bool(vm_method(obj, S(306), 1, &arg)); }
 
+/* The box of the script's own clip, for obj.hitTest(this) done many times in
+ * one run: clip_hittest would compute it again each time, from the same
+ * matrices and shapes. Only a call into game code (or a write) can change
+ * those, so each one drops it. */
+typedef struct {
+    int state; /* 0 not known, 1 known, -1 no box */
+    float b[4];
+} SelfBox;
+
+static inline void box_drop(SelfBox *sb) { sb->state = 0; }
+
+/* obj.hitTest(self), as vm_call_method does it for a clip (its own hitTest
+ * variable, if it has one, else the builtin: clip_hittest(obj, self)) */
+static bool hit_self(Value obj, Value self, SelfBox *sb)
+{
+    if (obj.t != V_CLIP)
+        return hit_test(obj, self);
+    Clip *c = to_clip(obj);
+    if (!c)
+        return false;
+    Str *ht = S(306);
+    Value *own = ht->onclip ? props_get(&c->vars, ht) : NULL;
+    if (own && own->t == V_OBJ) {
+        box_drop(sb);
+        return hit_test(obj, self);
+    }
+    Clip *o = to_clip(self);
+    if (!o)
+        return false;
+    float a[4];
+    if (!clip_world_bounds(c, a))
+        return false;
+    if (sb->state == 0)
+        sb->state = clip_world_bounds(o, sb->b) ? 1 : -1;
+    if (sb->state < 0)
+        return false;
+    const float *b = sb->b;
+    return a[0] <= b[2] && b[0] <= a[2] && a[1] <= b[3] && b[1] <= a[3];
+}
+
+/* enemy(e) (s2337, function 211), on the clip that defined it: reg1 this,
+ * reg2 its _parent, reg3 e; no locals, no enclosing scope, so its names
+ * resolve as the enterFrame script's do */
+static void enemy_body(Vm *vm, Value self, Value par, Value e, SelfBox *sb)
+{
+    if (!hit_self(gm(e, 579), self, sb)) /* e.foot.hitTest(this) */
+        return;
+    if (!lt(gm(e, 167), vm_add2(sub(gm(par, 167), gv(vm, 580)), v_num(15))))
+        return;
+    if (!lt(v_num(0), gm(gm(e, 249), 221))) /* e.hit.yspeed > 0 */
+        return;
+    sm(e, 167, sub(gm(par, 167), gv(vm, 580)));
+    box_drop(sb);
+    Value z = v_num(0);
+    vm_method(gm(e, 249), S(41), 1, &z); /* e.hit.floor(0) */
+}
+
+/* whether the `enemy` the script would call is still enemy() itself, made
+ * by this clip's load script */
+static bool enemy_is_ours(Vm *vm)
+{
+    Clip *t = vm->target;
+    if (!t || !t->alive || vm->act || vm->scope)
+        return false;
+    Value *f = S(583)->onclip ? props_get(&t->vars, S(583)) : NULL;
+    if (!f || f->t != V_OBJ || f->u.o->kind != OBJ_FUNC || f->u.o->u.fn.fi != 211 || f->u.o->u.fn.scope)
+        return false;
+    Clip *base = P.pool[f->u.o->u.fn.base_idx];
+    return base == t && base->gen == f->u.o->u.fn.base_gen && t->parent;
+}
+
 /* ------------------------------------------------------------------
  * s2338: the smiling platforms' collisions (sprite 3431, depth 1,
  * enterFrame). On screen: the koopa lands on it, then each of
  * _root.level.enemy1..15 is passed to enemy() (s2337), then the mushroom,
  * the 1-up, the starman and the two fireballs.
  *
- * enemy(e) begins `if (this.hitTest(e.foot))`: for an e that is neither a
- * clip nor an object, e.foot is undefined, the hitTest undefined, and the
- * call does nothing else. Those calls (most of the 15, most frames) are
- * skipped; the others are made as the script makes them. */
+ * enemy(e) (s2337) begins `if (e.foot.hitTest(this))`: for an undefined
+ * e, e.foot is undefined, the hitTest undefined, and the call does nothing
+ * else. Those calls are skipped, and the others done here (enemy_body)
+ * while `enemy` is still the function this clip made; else called. */
 static void n2338(Vm *vm)
 {
     if (to_bool(gm(gv(vm, 32), 180))) /* _root.gamepause */
@@ -65,7 +136,9 @@ static void n2338(Vm *vm)
     sm(pp, 297, v_bool(true));
     const Value self = vm->thisv;
     const Value koopa = gv(vm, 587);
-    if (hit_test(gm(koopa, 249), self)) { /* koopa.hit */
+    SelfBox sb = {0};
+    if (hit_self(gm(koopa, 249), self, &sb)) { /* koopa.hit */
+        box_drop(&sb); /* what follows writes and calls */
         bool land = lt(gm(koopa, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(18))) ||
                     lt(gm(koopa, 589), sub(gm(pp, 167), gv(vm, 580))); /* _y, ysize, oldy */
         if (land && lt(sub(math_abs(vm, sub(gm(koopa, 171), gm(pp, 171))), gv(vm, 586)), v_num(10)) && /* xsize */
@@ -91,35 +164,48 @@ static void n2338(Vm *vm)
     static const short enemies[15] = {248, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265};
     for (int i = 0; i < 15; i++) {
         Value e = gm(level, enemies[i]);
-        if (e.t != V_CLIP && e.t != V_OBJ)
-            continue;
-        vm->stack[vm->sp++] = e;
-        vm_callfunc_ns(vm, 1, 583); /* enemy(e) */
-        vm->sp--;
+        /* looked up at each call, as the script does: game code (floor())
+         * could replace it */
+        if (enemy_is_ours(vm) && *vm_call_depth() <= 120) {
+            if (e.t == V_UNDEF || e.t == V_NULL)
+                continue; /* e.foot undefined: the hitTest fails */
+            ++*vm_call_depth();
+            enemy_body(vm, self, v_clip(vm->target->parent), e, &sb);
+            --*vm_call_depth();
+        } else {
+            box_drop(&sb);
+            vm->stack[vm->sp++] = e;
+            vm_callfunc_ns(vm, 1, 583); /* enemy(e) */
+            vm->sp--;
+        }
     }
     /* the mushroom and the 1-up: stood on top */
     static const short riders[2] = {604, 605};
     for (int i = 0; i < 2; i++) {
         Value o = gm(level, riders[i]);
-        if (hit_test(gm(o, 249), self) && lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(15))) &&
+        if (hit_self(gm(o, 249), self, &sb) && lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(15))) &&
             lt(v_num(0), gm(o, 221))) {
             sm(o, 221, v_num(0));
             sm(o, 167, sub(gm(pp, 167), gv(vm, 580)));
+            box_drop(&sb);
         }
     }
     {
         Value o = gm(level, 606); /* starman */
-        if (hit_test(gm(o, 249), self) && lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(20))))
+        if (hit_self(gm(o, 249), self, &sb) && lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(20)))) {
             vm_method(o, S(607), 0, NULL); /* bounce() */
+            box_drop(&sb);
+        }
     }
     static const short fireballs[2] = {608, 611};
     for (int i = 0; i < 2; i++) {
         Value o = gm(level, fireballs[i]);
-        if (!hit_test(gm(o, 249), self) || !to_bool(gm(o, 609))) /* thrown */
+        if (!hit_self(gm(o, 249), self, &sb) || !to_bool(gm(o, 609))) /* thrown */
             continue;
         if (lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(7.5))) && lt(v_num(0), gm(o, 221))) {
             Value a = sub(gm(pp, 167), gv(vm, 580));
             vm_method(o, S(607), 1, &a); /* bounce(y) */
+            box_drop(&sb);
         }
     }
 }
@@ -212,7 +298,7 @@ static const struct {
     {256, "enemy6"}, {257, "enemy7"}, {258, "enemy8"}, {259, "enemy9"}, {260, "enemy10"}, {261, "enemy11"},
     {262, "enemy12"}, {263, "enemy13"}, {264, "enemy14"}, {265, "enemy15"}, {249, "hit"}, {285, "fall"},
     {297, "_visible"}, {306, "hitTest"}, {358, "usfxg"}, {418, "xcam"}, {419, "ycam"}, {580, "ysize"},
-    {583, "enemy"}, {585, "_parent"}, {586, "xsize"}, {587, "koopa"}, {589, "oldy"}, {591, "statue"},
+    {583, "enemy"}, {579, "foot"}, {41, "floor"}, {584, "guy"}, {585, "_parent"}, {586, "xsize"}, {587, "koopa"}, {589, "oldy"}, {591, "statue"},
     {592, "thwomp"}, {593, "gotoAndPlay"}, {595, "ladder"}, {604, "mushroom"}, {605, "up1"}, {606, "starman"},
     {607, "bounce"}, {608, "fireball1"}, {609, "thrown"}, {611, "fireball2"}, {683, "touch"}, {706, "ymax"},
     {707, "origx"}, {708, "origy"}, {949, "stepping"}, {952, "pull"}, {1159, "nocull"}, {1435, "x"},
@@ -257,6 +343,13 @@ void fast_scripts_init(void)
             plat_log("fast scripts off: string %d is not %s", names[i].i, names[i].s);
             return;
         }
+    /* enemy(): DefineFunction2, this in reg1, _parent in reg2, e in reg3 */
+    const FlFunc *fe = 211 < g_nfuncs ? &g_funcs[211] : NULL;
+    if (!fe || fe->script != 2337 || !fe->df2 || fe->flags != 0xA9 || fe->nparams != 1 ||
+        g_params[fe->param_first].reg != 3 || g_params[fe->param_first].name != 584) {
+        plat_log("fast scripts off: enemy() is not function 211");
+        return;
+    }
     if (placed_with(3431, 1, 2336, 2338))
         vm_set_native(2338, n2338);
     else

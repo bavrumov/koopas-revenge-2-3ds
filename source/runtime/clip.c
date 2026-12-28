@@ -1342,6 +1342,14 @@ bool clip_bounds(Clip *c, const FlMatrix *m, float *x0, float *y0, float *x1, fl
     return any;
 }
 
+/* what clip_hittest computes for one side: c's box on the stage */
+bool clip_world_bounds(Clip *c, float b[4])
+{
+    FlMatrix m;
+    clip_global_matrix(c, &m);
+    return clip_bounds(c, &m, &b[0], &b[1], &b[2], &b[3]);
+}
+
 bool clip_hittest(Clip *a, Clip *b)
 {
     if (!a || !b)

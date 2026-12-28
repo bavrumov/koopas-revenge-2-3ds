@@ -1550,6 +1550,7 @@ Value vm_get_var(Vm *vm, Str *name)
     return get_variable(vm, name, NULL);
 }
 Value vm_get_mem(Value o, Str *name) { return member_get(o, name); }
+int *vm_call_depth(void) { return &call_depth; }
 void vm_set_var(Vm *vm, Str *name, Value v)
 {
     /* the same for a variable the clip already has: set_variable would find
