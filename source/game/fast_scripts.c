@@ -44,14 +44,26 @@ static inline bool hit_test(Value obj, Value arg) { return to_bool(vm_method(obj
 typedef struct {
     int state; /* 0 not known, 1 known, -1 no box */
     float b[4];
+    /* in the same way, what n2338 reads again and again: _root.level, and
+     * whether `enemy` is still the clip's own enemy() (0 not known) */
+    bool level_ok;
+    Value level;
+    int ours;
 } SelfBox;
 
-static inline void box_drop(SelfBox *sb) { sb->state = 0; }
+static inline void box_drop(SelfBox *sb)
+{
+    sb->state = 0;
+    sb->level_ok = false;
+    sb->ours = 0;
+}
 
 /* obj.hitTest(self), as vm_call_method does it for a clip (its own hitTest
  * variable, if it has one, else the builtin: clip_hittest(obj, self)) */
 static bool hit_self(Value obj, Value self, SelfBox *sb)
 {
+    if (obj.t == V_UNDEF || obj.t == V_NULL)
+        return false; /* vm_call_method gives undefined */
     if (obj.t != V_CLIP)
         return hit_test(obj, self);
     Clip *c = to_clip(obj);
@@ -118,6 +130,15 @@ static bool enemy_is_ours(Vm *vm)
  * e, e.foot is undefined, the hitTest undefined, and the call does nothing
  * else. Those calls are skipped, and the others done here (enemy_body)
  * while `enemy` is still the function this clip made; else called. */
+static Value level_of(Vm *vm, SelfBox *sb)
+{
+    if (!sb->level_ok) {
+        sb->level = gm(gv(vm, 32), 184); /* _root.level */
+        sb->level_ok = true;
+    }
+    return sb->level;
+}
+
 static void n2338(Vm *vm)
 {
     if (to_bool(gm(gv(vm, 32), 180))) /* _root.gamepause */
@@ -163,15 +184,17 @@ static void n2338(Vm *vm)
                 sm(gv(vm, 587), 186, v_str(S(187)));       /* "standard" */
         }
     }
-    /* _root.level is read at each use, as the script does (game code that
-     * enemy() and bounce() call could change it) */
-#define LEVEL gm(gv(vm, 32), 184)
+    /* _root.level, which the script reads at each use, is read again after
+     * each write or call into game code (box_drop) */
+#define LEVEL level_of(vm, &sb)
     static const short enemies[15] = {248, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265};
     for (int i = 0; i < 15; i++) {
         Value e = gm(LEVEL, enemies[i]);
-        /* looked up at each call, as the script does: game code (floor())
-         * could replace it */
-        if (enemy_is_ours(vm) && *vm_call_depth() <= 120) {
+        /* `enemy` is looked up at each call by the script: again here after
+         * game code ran (floor() could replace it) */
+        if (!sb.ours)
+            sb.ours = enemy_is_ours(vm) ? 1 : -1;
+        if (sb.ours > 0 && *vm_call_depth() <= 120) {
             if (e.t == V_UNDEF || e.t == V_NULL)
                 continue; /* e.foot undefined: the hitTest fails */
             ++*vm_call_depth();
@@ -219,42 +242,78 @@ static void n2338(Vm *vm)
  * s3414: the falling platforms (sprite 4457, depth 5, enterFrame): stepped
  * on, they shake, fall, and come back. Runs for every one in the level,
  * every frame. */
+/* the clip's own variables n3414 reads: kept between its reads, its own
+ * writes go through to them, and anything else that runs (a write elsewhere,
+ * a call) drops them all */
+enum { V_FALL, V_TOUCH, V_FALLREADY, V_STEPPING, V_PULL, V_YSPEED, V_YMAX, V_ORIGX, V_ORIGY, V_N };
+static const short own_names[V_N] = {285, 683, 1471, 949, 952, 221, 706, 707, 708};
+typedef struct {
+    Value v[V_N];
+    bool ok[V_N];
+} Own;
+
+/* only for a live clip: a removed one's variables are not where reads look */
+static inline bool own_keeps(Vm *vm) { return vm->target && vm->target->alive && !vm->act && !vm->scope; }
+
+static Value og(Vm *vm, Own *o, int k)
+{
+    if (!o->ok[k]) {
+        o->v[k] = gv(vm, own_names[k]);
+        o->ok[k] = own_keeps(vm);
+    }
+    return o->v[k];
+}
+
+static void os(Vm *vm, Own *o, int k, Value v)
+{
+    sv(vm, own_names[k], v);
+    /* now the variable of the clip (set_variable puts it there): read back as v */
+    o->v[k] = v;
+    o->ok[k] = own_keeps(vm);
+}
+
+static inline void own_drop(Own *o) { memset(o->ok, 0, sizeof o->ok); }
+
 static void n3414(Vm *vm)
 {
     if (to_bool(gm(gv(vm, 32), 180))) /* _root.gamepause */
         return;
+    Own o;
+    own_drop(&o);
     const Value koopa = gv(vm, 587);
     const Value par = gv(vm, 585); /* _parent */
     if (lt(gm(koopa, 167), v_num(to_num(gm(par, 167)) - 10)) && hit_test(gm(koopa, 249), vm->thisv))
-        sv(vm, 949, v_bool(true)); /* stepping */
-    if (to_bool(gv(vm, 949))) {
-        sv(vm, 1471, vm_add2(gv(vm, 1471), v_num(1))); /* fallready += 1 */
-        sv(vm, 952, v_bool(true));                     /* pull */
+        os(vm, &o, V_STEPPING, v_bool(true));
+    own_drop(&o); /* the hitTest could have been the game's own */
+    if (to_bool(og(vm, &o, V_STEPPING))) {
+        os(vm, &o, V_FALLREADY, vm_add2(og(vm, &o, V_FALLREADY), v_num(1))); /* fallready += 1 */
+        os(vm, &o, V_PULL, v_bool(true));
     } else {
-        sv(vm, 1471, v_num(0));
+        os(vm, &o, V_FALLREADY, v_num(0));
     }
-    sv(vm, 949, v_bool(false));
+    os(vm, &o, V_STEPPING, v_bool(false));
     int frame = 0;
-    if (!lt(v_num(-89), gv(vm, 285))) /* !(fall > -89) */
+    if (!lt(v_num(-89), og(vm, &o, V_FALL))) /* !(fall > -89) */
         frame = 4;
-    else if (lt(gv(vm, 285), v_num(0)))
+    else if (lt(og(vm, &o, V_FALL), v_num(0)))
         frame = 5;
-    else if (to_bool(gv(vm, 683))) /* touch */
+    else if (to_bool(og(vm, &o, V_TOUCH)))
         frame = 3;
-    else if (lt(v_num(15), gv(vm, 1471)))
-        sv(vm, 683, v_bool(true));
-    else if (lt(v_num(0), gv(vm, 1471)))
+    else if (lt(v_num(15), og(vm, &o, V_FALLREADY)))
+        os(vm, &o, V_TOUCH, v_bool(true));
+    else if (lt(v_num(0), og(vm, &o, V_FALLREADY)))
         frame = 2;
-    else if (!to_bool(gv(vm, 683)))
+    else if (!to_bool(og(vm, &o, V_TOUCH)))
         frame = 1;
     Value koopa2 = koopa;
     if (frame) {
         Value a = v_num(frame);
         vm_method(par, S(71), 1, &a); /* _parent.gotoAndStop */
+        own_drop(&o);
         koopa2 = gv(vm, 587);       /* read again after it, as the script does */
     }
-    if (to_bool(gv(vm, 683))) {
-        sv(vm, 285, v_num(to_num(gv(vm, 285)) - 1));
+    if (to_bool(og(vm, &o, V_TOUCH))) {
+        os(vm, &o, V_FALL, v_num(to_num(og(vm, &o, V_FALL)) - 1));
         bool keep = false;
         if (to_bool(gm(koopa2, 188)))                       /* air */
             ;
@@ -269,27 +328,31 @@ static void n3414(Vm *vm)
         else
             keep = true;
         if (!keep)
-            sv(vm, 952, v_bool(false)); /* pull */
+            os(vm, &o, V_PULL, v_bool(false));
     }
-    if (vm_eq(gv(vm, 285), v_num(-90))) {
-        sm(par, 1435, gv(vm, 707)); /* _parent.x = origx (sic: x, not _x) */
-        sm(par, 167, gv(vm, 708));  /* _parent._y = origy */
-        sv(vm, 221, v_num(0));
+    if (vm_eq(og(vm, &o, V_FALL), v_num(-90))) {
+        Value ox = og(vm, &o, V_ORIGX);
+        sm(par, 1435, ox); /* _parent.x = origx (sic: x, not _x) */
+        own_drop(&o);
+        sm(par, 167, og(vm, &o, V_ORIGY)); /* _parent._y = origy */
+        own_drop(&o);
+        os(vm, &o, V_YSPEED, v_num(0));
         return;
     }
-    if (vm_eq(gv(vm, 285), v_num(-100))) {
-        sv(vm, 285, v_num(15));
-        sv(vm, 683, v_bool(false));
+    if (vm_eq(og(vm, &o, V_FALL), v_num(-100))) {
+        os(vm, &o, V_FALL, v_num(15));
+        os(vm, &o, V_TOUCH, v_bool(false));
         return;
     }
-    if (lt(v_num(0), gv(vm, 285)) || !lt(v_num(-90), gv(vm, 285)))
+    if (lt(v_num(0), og(vm, &o, V_FALL)) || !lt(v_num(-90), og(vm, &o, V_FALL)))
         return;
-    sv(vm, 221, vm_add2(gv(vm, 221), v_num(1))); /* yspeed += 1 */
-    if (lt(gv(vm, 706), gv(vm, 221)))             /* yspeed > ymax */
-        sv(vm, 221, gv(vm, 706));
-    sm(par, 167, vm_add2(gm(par, 167), gv(vm, 221)));
-    if (to_bool(gv(vm, 952)))
-        sm(koopa2, 167, vm_add2(gm(koopa2, 167), gv(vm, 221)));
+    os(vm, &o, V_YSPEED, vm_add2(og(vm, &o, V_YSPEED), v_num(1))); /* yspeed += 1 */
+    if (lt(og(vm, &o, V_YMAX), og(vm, &o, V_YSPEED)))               /* yspeed > ymax */
+        os(vm, &o, V_YSPEED, og(vm, &o, V_YMAX));
+    sm(par, 167, vm_add2(gm(par, 167), og(vm, &o, V_YSPEED)));
+    own_drop(&o);
+    if (to_bool(og(vm, &o, V_PULL)))
+        sm(koopa2, 167, vm_add2(gm(koopa2, 167), og(vm, &o, V_YSPEED)));
 }
 
 /* ------------------------------------------------------------------
