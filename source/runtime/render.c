@@ -238,8 +238,14 @@ static void draw_kids(Clip *c, const FlMatrix *m, const FlCxform *cx, int level)
 {
     Strip strips[MAX_STRIPS];
     int nstrips = 0;
-    if (widen_on && c->script_moved && c->type == DO_SPRITE && c->nkids >= 2 && c->nkids <= 64)
-        nstrips = find_strips(c, m, strips);
+    if (widen_on && c->script_moved && c->type == DO_SPRITE && c->nkids >= 2 && c->nkids <= 64) {
+        /* first the box (cached; -1: not known): a row that spans the stage
+         * needs a sprite as wide, and actors and effects are far narrower */
+        float b[4];
+        int r = clip_sub_bounds(c, b);
+        if (r < 0 || (r > 0 && (b[2] - b[0]) * m->a >= g_stage_w - 1))
+            nstrips = find_strips(c, m, strips);
+    }
     for (int i = 0; i < c->nkids; i++) {
         Clip *k = c->kids[i];
         if (k->clipdepth) {
