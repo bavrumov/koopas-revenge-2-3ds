@@ -44,6 +44,8 @@ int port_level_flags(int i);
 bool port_level_open(int i);    /* beaten, or the hub: the level list may jump there */
 
 void port_init(void);
+/* hand-written stand-ins for the hottest scripts (fast_scripts.c) */
+void fast_scripts_init(void);
 void port_top_view(PortView *pv);
 void port_set_top_filter(bool on);
 void port_state(GameState *gs);

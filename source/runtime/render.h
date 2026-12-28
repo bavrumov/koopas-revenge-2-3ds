@@ -27,6 +27,10 @@ void render_set_filter(RenderFilter f, void *ctx);
  * in its usual place among the others; NULL for none. Cleared by
  * render_set_filter(NULL, ...), as a top-screen pass ends. */
 void render_set_stretch(Clip *c, const FlMatrix *m);
+/* Widescreen: the stage x range in view (stage px). Rows of copies in sprites
+ * moved by scripts that span the stage go on to it (see render.c). Cleared
+ * with the stretch. */
+void render_set_widen(bool on, float x0, float x1);
 void render_clip(Clip *c, const FlMatrix *view);
 /* A shape character on its own (icons for the bottom screen). */
 void render_shape(int ch, const FlMatrix *m, const FlCxform *cx);

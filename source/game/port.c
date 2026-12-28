@@ -38,6 +38,7 @@ void port_init(void)
     s_level = str_c("level");
     s_player = str_c("player");
     find_chars();
+    fast_scripts_init();
 }
 
 static const char *root_label(int *frame_out)
@@ -137,6 +138,9 @@ void port_set_top_filter(bool on)
         render_set_stretch(w, &st);
     } else
         render_set_stretch(NULL, NULL);
+    /* and the backdrops' rows of copies (the water's surface, cloud bands)
+     * made for the stage go on to the screen's edges (render.c) */
+    render_set_widen(on && widescreen_now, x0, x1);
 }
 
 static int var_int(Clip *c, const char *name, int dflt)

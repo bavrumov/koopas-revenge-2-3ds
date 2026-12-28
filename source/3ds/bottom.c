@@ -164,7 +164,19 @@ static Rect pause_item(int i)
 static Rect level_row(int k)
 {
     float y = 28 + k * 26;
-    return (Rect){8, y, 312, y + 23};
+    return (Rect){8, y, 302, y + 23};
+}
+
+/* a list's scroll bar, right of its rows: the track, and a thumb as long as
+ * the share of the list in view, where the view is */
+static void scroll_bar(int first, int total)
+{
+    if (total <= LEVEL_ROWS)
+        return;
+    const float x0 = 306, x1 = 312, y0 = level_row(0).y0, y1 = level_row(LEVEL_ROWS - 1).y1;
+    gpu_rect(x0, y0, x1, y1, C_LOCKED_PANEL);
+    float h = (y1 - y0) * LEVEL_ROWS / total, t = y0 + (y1 - y0) * first / total;
+    gpu_rect(x0, t, x1, t + h, C_DIM);
 }
 
 static const Rect BACK_BTN = {8, 212, 100, 236};
@@ -499,6 +511,7 @@ static void draw_levels(const GameState *gs)
         if (f > 0)
             textb(r.x1 - 18, r.y0 + 4, 12, C_GREEN, "+");
     }
+    scroll_bar(level_scroll, port_nlevels);
     nav_buttons();
     text(108, 218, 10, C_DIM, "A go");
 }
@@ -519,6 +532,7 @@ static void draw_medals(void)
         gpu_rect(r.x0 + 6, r.y0 + 6, r.x0 + 17, r.y0 + 17, got ? C_ACCENT : 0x3a4560ffu);
         text(r.x0 + 26, r.y0 + 4, 12, got ? C_TEXT : C_LOCK, got ? port_medal_names[i] : "? ? ?");
     }
+    scroll_bar(medal_scroll, PORT_NMEDALS);
     nav_buttons();
 }
 

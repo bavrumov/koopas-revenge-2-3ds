@@ -11,6 +11,8 @@ static RenderFilter filter;
 static void *filter_ctx;
 static Clip *stretch_c;
 static FlMatrix stretch_m;
+static bool widen_on;
+static float widen_x0, widen_x1;
 static bool cull_on;
 static float cull_x0, cull_y0, cull_x1, cull_y1;
 static int cur_cmat = -1;
@@ -93,8 +95,10 @@ void render_set_filter(RenderFilter f, void *ctx)
 {
     filter = f;
     filter_ctx = ctx;
-    if (!f)
+    if (!f) {
         stretch_c = NULL;
+        widen_on = false;
+    }
 }
 
 void render_set_stretch(Clip *c, const FlMatrix *m)
@@ -102,6 +106,13 @@ void render_set_stretch(Clip *c, const FlMatrix *m)
     stretch_c = c && m ? c : NULL;
     if (stretch_c)
         stretch_m = *m;
+}
+
+void render_set_widen(bool on, float x0, float x1)
+{
+    widen_on = on;
+    widen_x0 = x0;
+    widen_x1 = x1;
 }
 
 static void draw_shape_index(int si, const FlMatrix *m, const FlCxform *cx)
@@ -148,8 +159,93 @@ static int morph_state(Clip *c)
 
 static void draw(Clip *c, const FlMatrix *pm, const FlCxform *pcx, int depth_level);
 
+/* Widescreen: a sprite moved by a script (a background the game scrolls or
+ * wraps) may hold a row of copies of one clip laid edge to edge, made to span
+ * the 550 px stage and no more (the water's surface, cloud bands). Where such
+ * a row stops inside the wider view, it goes on with more copies of its end
+ * one, a step apart, as the game would have placed them for a wider stage. */
+#define MAX_STRIPS 4
+typedef struct {
+    short first, last;   /* kid indexes of its left and right ends */
+    short nleft, nright; /* copies to add on each side */
+    float step;          /* parent space */
+} Strip;
+
+static bool same_row(const Clip *a, const Clip *b)
+{
+    return a->ch == b->ch && a->type == b->type && fabsf(a->m.a - b->m.a) < 1e-3f && fabsf(a->m.d - b->m.d) < 1e-3f &&
+           fabsf(a->m.b - b->m.b) < 1e-3f && fabsf(a->m.c - b->m.c) < 1e-3f && fabsf(a->m.ty - b->m.ty) <= 0.5f;
+}
+
+static int find_strips(Clip *c, const FlMatrix *m, Strip *out)
+{
+    if (m->b != 0 || m->c != 0 || m->a <= 0)
+        return 0;
+    int n = 0;
+    uint64_t used = 0;
+    for (int i = 0; i < c->nkids && n < MAX_STRIPS; i++) {
+        Clip *k = c->kids[i];
+        if (k->clipdepth)
+            return 0;   /* masks: leave this sprite alone */
+        if ((used >> i & 1) || !k->visible || k->m.b != 0 || k->m.c != 0)
+            continue;
+        /* the members, in x order (few: insertion by index) */
+        short mem[64];
+        int nm = 0;
+        for (int j = i; j < c->nkids; j++) {
+            Clip *o = c->kids[j];
+            if (o->visible && !o->clipdepth && same_row(k, o)) {
+                used |= 1ull << j;
+                int p = nm++;
+                while (p > 0 && c->kids[mem[p - 1]]->m.tx > o->m.tx) {
+                    mem[p] = mem[p - 1];
+                    p--;
+                }
+                mem[p] = (short)j;
+            }
+        }
+        if (nm < 2)
+            continue;
+        float step = c->kids[mem[1]]->m.tx - c->kids[mem[0]]->m.tx;
+        bool even = step > 0.5f;
+        for (int q = 2; q < nm && even; q++)
+            even = fabsf(c->kids[mem[q]]->m.tx - c->kids[mem[q - 1]]->m.tx - step) <= 0.5f;
+        if (!even)
+            continue;
+        float x0, y0, x1, y1;
+        if (!clip_bounds(k, &k->m, &x0, &y0, &x1, &y1))
+            continue;
+        float w = x1 - x0;
+        if (step > w + 1 || step < w * 0.5f)
+            continue;   /* gaps between them, or piled up: not a strip */
+        /* its ends on the stage (the parent's matrix is a scale and a move) */
+        Clip *l = c->kids[mem[0]], *r = c->kids[mem[nm - 1]];
+        float lx = (l->m.tx + (x0 - k->m.tx)) * m->a + m->tx;
+        float rx = (r->m.tx + (x1 - k->m.tx)) * m->a + m->tx;
+        if (lx > 0.5f || rx < g_stage_w - 0.5f)
+            continue;   /* made for less than the stage: level art, not a backdrop */
+        float s = step * m->a;
+        int nl = lx > widen_x0 ? (int)ceilf((lx - widen_x0) / s) : 0;
+        int nr = rx < widen_x1 ? (int)ceilf((widen_x1 - rx) / s) : 0;
+        if (!nl && !nr)
+            continue;
+        out[n++] = (Strip){mem[0], mem[nm - 1], (short)(nl > 4 ? 4 : nl), (short)(nr > 4 ? 4 : nr), step};
+    }
+    return n;
+}
+
 static void draw_kids(Clip *c, const FlMatrix *m, const FlCxform *cx, int level)
 {
+    Strip strips[MAX_STRIPS];
+    int nstrips = 0;
+    if (widen_on && c->script_moved && c->type == DO_SPRITE && c->nkids >= 2 && c->nkids <= 64) {
+        /* first the box (cached; -1: not known): a row that spans the stage
+         * needs a sprite as wide, and actors and effects are far narrower */
+        float b[4];
+        int r = clip_sub_bounds(c, b);
+        if (r < 0 || (r > 0 && (b[2] - b[0]) * m->a >= g_stage_w - 1))
+            nstrips = find_strips(c, m, strips);
+    }
     for (int i = 0; i < c->nkids; i++) {
         Clip *k = c->kids[i];
         if (k->clipdepth) {
@@ -170,6 +266,16 @@ static void draw_kids(Clip *c, const FlMatrix *m, const FlCxform *cx, int level)
             continue;
         }
         draw(k, m, cx, level + 1);
+        for (int s = 0; s < nstrips; s++) {
+            int cnt = i == strips[s].first ? strips[s].nleft : i == strips[s].last ? strips[s].nright : 0;
+            float dir = i == strips[s].first ? -1.0f : 1.0f;
+            for (int q = 1; q <= cnt; q++) {
+                /* the end copy moved q steps out, in the parent's space */
+                FlMatrix t = {1, 0, 0, 1, dir * q * strips[s].step, 0}, tm;
+                mat_mul(&t, m, &tm);
+                draw(k, &tm, cx, level + 1);
+            }
+        }
     }
 }
 

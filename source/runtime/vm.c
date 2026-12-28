@@ -41,10 +41,8 @@ static inline Value pop(Vm *vm)
 static Str *k_root, *k_level0, *k_this, *k_parent, *k_global, *k_arguments, *k_super,
     *k_prototype, *k_constructor, *k_onEnterFrame, *k_length, *k_callee;
 
-static void init_keys(void)
+static void init_keys_now(void)
 {
-    if (k_root)
-        return;
     k_root = str_c("_root");
     k_level0 = str_c("_level0");
     k_this = str_c("this");
@@ -57,6 +55,13 @@ static void init_keys(void)
     k_onEnterFrame = str_c("onEnterFrame");
     k_length = str_c("length");
     k_callee = str_c("callee");
+}
+
+/* on every lookup: only the first one makes the keys */
+static inline void init_keys(void)
+{
+    if (__builtin_expect(!k_root, 0))
+        init_keys_now();
 }
 
 #ifdef KOOPA_HOST
@@ -87,9 +92,25 @@ void sprof_add(int idx, uint32_t t)
 }
 #endif
 
+/* Hand-written equivalents of a few hot scripts (port.c registers them,
+ * after checking they belong where it expects): same reads, writes and calls
+ * in the same order, with the repeated lookups done once */
+static FlScript *natives;
+
+void vm_set_native(int script, FlScript f)
+{
+    if (script < 0 || script >= g_nscripts)
+        return;
+    if (!natives)
+        natives = calloc(g_nscripts, sizeof *natives);
+    if (natives)
+        natives[script] = f;
+}
+
 void vm_run(int script, Clip *self)
 {
     init_keys();
+    const FlScript run = natives && natives[script] ? natives[script] : g_scripts[script];
     Vm vm;
     vm.thisv = v_clip(self);
     vm.target = vm.orig = self;
@@ -110,7 +131,7 @@ void vm_run(int script, Clip *self)
     if (prof) {
         struct timespec a, b;
         clock_gettime(CLOCK_MONOTONIC, &a);
-        g_scripts[script](&vm);
+        run(&vm);
         clock_gettime(CLOCK_MONOTONIC, &b);
         g_script_us[script] += (b.tv_sec - a.tv_sec) * 1e6 + (b.tv_nsec - a.tv_nsec) / 1e3;
         g_script_n[script]++;
@@ -120,11 +141,11 @@ void vm_run(int script, Clip *self)
 #ifdef __3DS__
     if (g_sprof_on) {
         u64 a = svcGetSystemTick();
-        g_scripts[script](&vm);
+        run(&vm);
         sprof_add(script, (uint32_t)(svcGetSystemTick() - a));
     } else
 #endif
-    g_scripts[script](&vm);
+    run(&vm);
     g_gc_locked = false;
 }
 
@@ -650,7 +671,7 @@ Value vm_call(Value fv, Value thisv, int nargs, const Value *args)
         }
     }
     call_depth++;
-    g_scripts[fi->script](&vm);
+    (natives && natives[fi->script] ? natives[fi->script] : g_scripts[fi->script])(&vm);
     call_depth--;
     return vm.ret;
 }
@@ -811,13 +832,15 @@ void vm_callmethod_s(Vm *vm, int s)
 
 /* push_num(n); getvar_s(a); callmethod_s(s), fused: obj.method(...) with n
  * arguments, as in Math.abs(x) */
-void vm_callmethod_ngs(Vm *vm, int n, int a, int s)
+/* returns whether it was one of Math's own functions (which change no
+ * variable or clip) */
+static bool callmethod_ngs(Vm *vm, int n, int a, int s)
 {
     if (vm->sp + 2 >= VM_STACK) {
         vm_push_num(vm, n);
         vm_getvar_s(vm, a);
         vm_callmethod_s(vm, s);
-        return;
+        return false;
     }
     Value o = get_variable(vm, g_str[a], NULL);
     if (o.t == V_OBJ && o.u.o->kind == OBJ_MATH && n >= 0 && n <= 2) {
@@ -840,10 +863,34 @@ void vm_callmethod_ngs(Vm *vm, int n, int a, int s)
                 args[i] = pop(vm);
             bool handled = false;
             push(vm, builtin_call(name->bid, o, n, args, &handled));
-            return;
+            return true;
         }
     }
     call_method_on(vm, o, n, v_str(g_str[s]));
+    return false;
+}
+
+void vm_callmethod_ngs(Vm *vm, int n, int a, int s) { callmethod_ngs(vm, n, a, s); }
+bool vm_callmethod_ngs_p(Vm *vm, int n, int a, int s) { return callmethod_ngs(vm, n, a, s); }
+
+/* vm_callmethod_s, and whether the call was the builtin hitTest on a clip
+ * (or a method of nothing): calls that change no variable or clip */
+bool vm_callmethod_s_p(Vm *vm, int s)
+{
+    bool pure = false;
+    Str *name = g_str[s];
+    if (name->bid == B_hitTest && vm->sp >= 2 && vm->sp < VM_STACK) {
+        Value o = vm->stack[vm->sp - 1];
+        if (o.t == V_UNDEF || o.t == V_NULL)
+            pure = true;
+        else if (o.t == V_CLIP) {
+            Clip *c = to_clip(o);
+            Value *own = c && name->onclip ? props_get(&c->vars, name) : NULL;
+            pure = !(own && own->t == V_OBJ);
+        }
+    }
+    vm_callmethod_s(vm, s);
+    return pure;
 }
 
 /* push_num(n); callfunc_s(s), fused */
@@ -1513,4 +1560,57 @@ void vm_GetURL2(Vm *vm)
     Value t = pop(vm);
     Value u = pop(vm);
     plat_log("getURL %s (%s): not on the 3DS", to_str(u)->s, to_str(t)->s);
+}
+
+/* ------------------------------------------------------------------ for native scripts */
+
+/* what GetVariable, GetMember (a name), SetVariable, SetMember (a name),
+ * Less2, Equals2 and Add2 do, for the hand-written scripts */
+Value vm_get_var(Vm *vm, Str *name)
+{
+    /* an event script has no locals: a variable of its own clip is where
+     * get_variable finds it first, unless the name is one it answers itself */
+    if (!vm->act && !vm->scope && name->onclip && vm->target && vm->target->alive) {
+        init_keys();
+        if (name != k_this && name != k_root && name != k_level0 && name != k_global && name != k_arguments) {
+            Value *v = props_get(&vm->target->vars, name);
+            if (v)
+                return *v;
+        }
+    }
+    return get_variable(vm, name, NULL);
+}
+Value vm_get_mem(Value o, Str *name) { return member_get(o, name); }
+int *vm_call_depth(void) { return &call_depth; }
+void vm_set_var(Vm *vm, Str *name, Value v)
+{
+    /* the same for a variable the clip already has: set_variable would find
+     * no local and set it on the clip */
+    if (!vm->act && !vm->scope && name->onclip && name->pid < 0 && vm->target && !is_path(name)) {
+        Value *lv = props_get(&vm->target->vars, name);
+        if (lv) {
+            *lv = v;
+            return;
+        }
+    }
+    set_variable(vm, name, v);
+}
+void vm_set_mem(Value o, Str *name, Value v) { member_set(o, name, v); }
+Value vm_less(Value a, Value b) { return abstract_less(a, b); }
+bool vm_eq(Value a, Value b) { return abstract_eq(a, b); }
+Value vm_add2(Value a, Value b)
+{
+    a = to_prim(a);
+    b = to_prim(b);
+    if (a.t == V_STR || b.t == V_STR)
+        return v_str(str_cat(to_str(a), to_str(b)));
+    return v_num(to_num(a) + to_num(b));
+}
+/* obj.name(args) as CallMethod does it: n arguments, the rest undefined */
+Value vm_method(Value o, Str *name, int n, const Value *a)
+{
+    Value args[MAXARGS];
+    for (int i = 0; i < MAXARGS; i++)
+        args[i] = i < n ? a[i] : v_undef();
+    return vm_call_method(o, name, n, args);
 }

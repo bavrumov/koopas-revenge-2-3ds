@@ -421,6 +421,7 @@ bool button_hit_bounds(Clip *c, const FlMatrix *m, float *x0, float *y0, float *
 const FlRect *clip_shape_rect(Clip *c);
 int clip_find_label(Clip *c, Str *label);   /* 0 = none */
 bool clip_hittest(Clip *a, Clip *b);
+bool clip_world_bounds(Clip *c, float b[4]);
 bool clip_hittest_point(Clip *c, float x, float y, bool shape);
 void clip_global_matrix(Clip *c, FlMatrix *out);
 bool clip_bounds(Clip *c, const FlMatrix *m, float *x0, float *y0, float *x1, float *y1);
@@ -514,6 +515,17 @@ struct Vm {
 void vm_run(int script, Clip *self);
 Value vm_call(Value fn, Value thisv, int nargs, const Value *args);
 Value vm_call_method(Value obj, Str *name, int nargs, const Value *args);
+/* native stand-ins for scripts, and what they need (vm.c) */
+void vm_set_native(int script, FlScript f);
+Value vm_get_var(Vm *vm, Str *name);
+Value vm_get_mem(Value o, Str *name);
+int *vm_call_depth(void);   /* vm_call's nesting count */
+void vm_set_var(Vm *vm, Str *name, Value v);
+void vm_set_mem(Value o, Str *name, Value v);
+Value vm_less(Value a, Value b);
+bool vm_eq(Value a, Value b);
+Value vm_add2(Value a, Value b);
+Value vm_method(Value o, Str *name, int n, const Value *a);
 
 void vm_push_num(Vm *vm, double n);
 void vm_push_str(Vm *vm, int s);
@@ -535,6 +547,8 @@ void vm_callfunc_s(Vm *vm, int s);
 /* more fused sequences (tools/gen.py peephole) */
 void vm_callmethod_ngs(Vm *vm, int n, int a, int s);
 void vm_callfunc_ns(Vm *vm, int n, int s);
+bool vm_callmethod_ngs_p(Vm *vm, int n, int a, int s);
+bool vm_callmethod_s_p(Vm *vm, int s);
 void vm_getvm_ss(Vm *vm, int a, int b);
 void vm_getmem_ss(Vm *vm, int a, int b);
 bool vm_and_b(Vm *vm);
