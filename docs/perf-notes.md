@@ -138,6 +138,40 @@ sideways stretch (`render_set_stretch`, in its usual place among the clips) to
 the width of the top screen, as the wipe covers the whole window in Flash.
 Drawing only: in the A/B only the draw hashes of the 33 wipe frames differ.
 
+## 1-5 in the rain (1.0.3)
+
+1-5's rainy part ran at 22-25 fps in 1.0.2: up to 78 platforms (s2338
+smiling, s3414 falling) each run every frame on or off screen, plus the
+block scripts and 120 raindrops. What brought it to 28-30 (average 28.2
+over a full run on an Old 3DS; the 78-platform stretch 26-28; elsewhere 30):
+
+| Change | Where | Effect |
+|---|---|---|
+| Native stand-ins for s2338 and s3414, registered only if the scripts and placements match (`fast_scripts_init` checks string indices, function 211's shape, `placed_with`) | game/fast_scripts.c, vm.c `vm_set_native` | the two biggest scripts in 1-5 |
+| enemy() done in place inside s2338 (the platform's world box cached until anything moves or game code runs) | `enemy_body`, `hit_self`, `SelfBox` | most of s2338's cost |
+| Generated copies of the block scripts s209/s219 with read reuse until an effect, and enemy() calls skipped when they provably do nothing | tools/fastgen.py -> gen/fast_gen.c, `fg_enemy` | s209/s219 ~half |
+| Rain at 75% of the drops (by clip index; a skipped drop is hidden and does nothing) | `n7091` | approved: not visibly thinner |
+| s3414's own variables kept between its reads; gotoAndStop to the frame already shown done as a plain stop | `Own`, `goto_same` | s3414 -18% host |
+| `init_keys()` inline on every lookup | vm.c | -6% host overall |
+
+**Testing method** (a first version broke the game: enemies fell through
+the platforms, because the enemies were never awake in the test runs):
+compare per-frame draw hashes (`KOOPA_DRAWCOUNT` needs `KOOPA_TEXSTAT` set
+too) between the build and `KOOPA_NONATIVE=1`, over 320 random input
+sequences in 1-5 (`KOOPA_RAINALL=1` to show every drop), 248 runs over
+all levels, runs with the koopa pinned next to enemies, and runs with
+every falling platform forced to fall; plus `tools/perf/ab.sh`.
+`KOOPA_FGCHECK=1` makes every skipped enemy() call anyway and counts any
+that did something (0 in ~1.4M). The broken build is caught in 40 of the
+320 runs.
+
+1-5 rains only at night (`!_root.day`); the boss approach sets day, so test
+the rain after the special level's ghost area, or with a test build that
+drops the `day` check from s86.
+
+Not done: s2338's enemy loop could skip platforms no enemy can reach, as
+the block scripts do (the 78-platform stretch, 3.6-5.2 ms).
+
 ## Open items
 
 - Single frames with 65-106 ms of scripts every ~20 s in levels (hw7
