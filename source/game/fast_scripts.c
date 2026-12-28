@@ -78,19 +78,19 @@ static bool hit_self(Value obj, Value self, SelfBox *sb)
 
 /* enemy(e) (s2337, function 211), on the clip that defined it: reg1 this,
  * reg2 its _parent, reg3 e; no locals, no enclosing scope, so its names
- * resolve as the enterFrame script's do */
-static void enemy_body(Vm *vm, Value self, Value par, Value e, SelfBox *sb)
+ * resolve as the enterFrame script's do. Its heights are reg2._parent._y:
+ * the platform's _parent._parent, as in the enterFrame script. */
+static void enemy_body(Vm *vm, Value self, Value reg2, Value e, SelfBox *sb)
 {
     if (!hit_self(gm(e, 579), self, sb)) /* e.foot.hitTest(this) */
         return;
-    if (!lt(gm(e, 167), vm_add2(sub(gm(par, 167), gv(vm, 580)), v_num(15))))
+    if (!lt(gm(e, 167), vm_add2(sub(gm(gm(reg2, 585), 167), gv(vm, 580)), v_num(15))))
         return;
     if (!lt(v_num(0), gm(gm(e, 249), 221))) /* e.hit.yspeed > 0 */
         return;
-    sm(e, 167, sub(gm(par, 167), gv(vm, 580)));
+    sm(e, 167, sub(gm(gm(reg2, 585), 167), gv(vm, 580)));
     box_drop(sb);
-    Value z = v_num(0);
-    vm_method(gm(e, 249), S(41), 1, &z); /* e.hit.floor(0) */
+    vm_method(gm(e, 249), S(41), 0, NULL); /* e.hit.floor() */
 }
 
 /* whether the `enemy` the script would call is still enemy() itself, made
@@ -146,24 +146,28 @@ static void n2338(Vm *vm)
             Value st = gm(koopa, 591); /* statue */
             if (to_bool(st))
                 st = gm(koopa, 188); /* air */
+            Value k = koopa;
             if (to_bool(st)) {
                 vm_callmethod_ngs(vm, 0, 32, 194); /* _root.groundshake() */
                 vm->sp--;
                 Value a = v_str(S(592)); /* "thwomp" */
                 vm_method(gm(gv(vm, 32), 358), S(593), 1, &a); /* _root.usfxg.gotoAndPlay */
+                k = gv(vm, 587); /* read again after game code, as the script does */
             }
-            sm(koopa, 221, v_num(0));
-            sm(koopa, 188, v_bool(false));
-            sm(koopa, 167, sub(gm(pp, 167), gv(vm, 580)));
+            sm(k, 221, v_num(0));
+            sm(gv(vm, 587), 188, v_bool(false));
+            sm(gv(vm, 587), 167, sub(gm(pp, 167), gv(vm, 580)));
             sm(gm(pp, 249), 949, v_bool(true)); /* hit.stepping */
-            if (vm_eq(gm(koopa, 186), v_str(S(595)))) /* movement == "ladder" */
-                sm(koopa, 186, v_str(S(187)));       /* "standard" */
+            if (vm_eq(gm(gv(vm, 587), 186), v_str(S(595)))) /* movement == "ladder" */
+                sm(gv(vm, 587), 186, v_str(S(187)));       /* "standard" */
         }
     }
-    const Value level = gm(gv(vm, 32), 184); /* _root.level */
+    /* _root.level is read at each use, as the script does (game code that
+     * enemy() and bounce() call could change it) */
+#define LEVEL gm(gv(vm, 32), 184)
     static const short enemies[15] = {248, 252, 253, 254, 255, 256, 257, 258, 259, 260, 261, 262, 263, 264, 265};
     for (int i = 0; i < 15; i++) {
-        Value e = gm(level, enemies[i]);
+        Value e = gm(LEVEL, enemies[i]);
         /* looked up at each call, as the script does: game code (floor())
          * could replace it */
         if (enemy_is_ours(vm) && *vm_call_depth() <= 120) {
@@ -182,7 +186,7 @@ static void n2338(Vm *vm)
     /* the mushroom and the 1-up: stood on top */
     static const short riders[2] = {604, 605};
     for (int i = 0; i < 2; i++) {
-        Value o = gm(level, riders[i]);
+        Value o = gm(LEVEL, riders[i]);
         if (hit_self(gm(o, 249), self, &sb) && lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(15))) &&
             lt(v_num(0), gm(o, 221))) {
             sm(o, 221, v_num(0));
@@ -191,7 +195,7 @@ static void n2338(Vm *vm)
         }
     }
     {
-        Value o = gm(level, 606); /* starman */
+        Value o = gm(LEVEL, 606); /* starman */
         if (hit_self(gm(o, 249), self, &sb) && lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(20)))) {
             vm_method(o, S(607), 0, NULL); /* bounce() */
             box_drop(&sb);
@@ -199,7 +203,7 @@ static void n2338(Vm *vm)
     }
     static const short fireballs[2] = {608, 611};
     for (int i = 0; i < 2; i++) {
-        Value o = gm(level, fireballs[i]);
+        Value o = gm(LEVEL, fireballs[i]);
         if (!hit_self(gm(o, 249), self, &sb) || !to_bool(gm(o, 609))) /* thrown */
             continue;
         if (lt(gm(o, 167), vm_add2(sub(gm(pp, 167), gv(vm, 580)), v_num(7.5))) && lt(v_num(0), gm(o, 221))) {
@@ -242,22 +246,24 @@ static void n3414(Vm *vm)
         frame = 2;
     else if (!to_bool(gv(vm, 683)))
         frame = 1;
+    Value koopa2 = koopa;
     if (frame) {
         Value a = v_num(frame);
         vm_method(par, S(71), 1, &a); /* _parent.gotoAndStop */
+        koopa2 = gv(vm, 587);       /* read again after it, as the script does */
     }
     if (to_bool(gv(vm, 683))) {
         sv(vm, 285, v_num(to_num(gv(vm, 285)) - 1));
         bool keep = false;
-        if (to_bool(gm(koopa, 188)))                       /* air */
+        if (to_bool(gm(koopa2, 188)))                       /* air */
             ;
-        else if (!vm_eq(gm(koopa, 186), v_str(S(187))))   /* movement != "standard" */
+        else if (!vm_eq(gm(koopa2, 186), v_str(S(187))))   /* movement != "standard" */
             ;
-        else if (lt(vm_add2(vm_add2(gm(par, 171), v_num(to_num(gm(par, 181)) * 0.15)), v_num(10)), gm(koopa, 171)))
+        else if (lt(vm_add2(vm_add2(gm(par, 171), v_num(to_num(gm(par, 181)) * 0.15)), v_num(10)), gm(koopa2, 171)))
             ;
-        else if (lt(gm(koopa, 171), v_num(to_num(gm(par, 171)) - to_num(gm(par, 181)) * 0.15 - 10)))
+        else if (lt(gm(koopa2, 171), v_num(to_num(gm(par, 171)) - to_num(gm(par, 181)) * 0.15 - 10)))
             ;
-        else if (lt(gm(koopa, 167), v_num(to_num(gm(par, 167)) - 15)))
+        else if (lt(gm(koopa2, 167), v_num(to_num(gm(par, 167)) - 15)))
             ;
         else
             keep = true;
@@ -282,7 +288,7 @@ static void n3414(Vm *vm)
         sv(vm, 221, gv(vm, 706));
     sm(par, 167, vm_add2(gm(par, 167), gv(vm, 221)));
     if (to_bool(gv(vm, 952)))
-        sm(koopa, 167, vm_add2(gm(koopa, 167), gv(vm, 221)));
+        sm(koopa2, 167, vm_add2(gm(koopa2, 167), gv(vm, 221)));
 }
 
 /* ------------------------------------------------------------------ registration */
