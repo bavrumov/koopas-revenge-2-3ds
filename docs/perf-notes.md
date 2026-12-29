@@ -172,6 +172,19 @@ drops the `day` check from s86.
 Not done: s2338's enemy loop could skip platforms no enemy can reach, as
 the block scripts do (the 78-platform stretch, 3.6-5.2 ms).
 
+## Mirrored sprites and _xscale/_yscale (1.0.4)
+
+The runtime kept one rotation per clip and stored a mirror as a negative
+yscale. The 1-6 boss (the purple can, sprite 2557) places mirrored parts
+(a = -1, d = 1) and sets their `_xscale` and `_yscale` to 100 every frame:
+that made a 180-degree turn, so the can was drawn upside down and half in
+the floor while its hitbox was right. Flash keeps each axis's own angle
+(`Clip.skew`, the y axis's, as Ruffle does): both scales are positive,
+rotation = atan2(b, a), skew = atan2(-c, d); setting `_rotation` turns both.
+Save states keep their format: the skew follows from the saved matrix.
+A/B scenes same; in 248 level runs, one frame at a level's start differs in
+19 (rounding, and the koopa's turn pose in 3-4 now matching the next frame).
+
 ## Open items
 
 - Single frames with 65-106 ms of scripts every ~20 s in levels (hw7

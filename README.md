@@ -11,7 +11,7 @@ Flash Player 8 did, drawing on the 3DS GPU at the original 30 fps. It is the
 same method, and largely the same runtime, as
 [A Koopa's Revenge 3DS](https://github.com/bavrumov/koopas-revenge-3ds).
 
-**Status: 1.0.3** (1.0.1 fixes the `.cia`'s music: stutter, silence after sleep, a freeze on quit; 1.0.2 ignores the press or touch that closes the pause menu; 1.0.3 speeds up 1-5's rain, extends its water and clouds to the widescreen edges, and adds scroll bars to the medals and level lists). Plays on an Old 3DS at the original 30 fps almost throughout
+**Status: 1.0.4** (1.0.1 fixes the `.cia`'s music: stutter, silence after sleep, a freeze on quit; 1.0.2 ignores the press or touch that closes the pause menu; 1.0.3 speeds up 1-5's rain, extends its water and clouds to the widescreen edges, and adds scroll bars to the medals and level lists; 1.0.4 fixes mirrored sprites drawn upside down, such as the 1-6 boss). Plays on an Old 3DS at the original 30 fps almost throughout
 (tested through the tutorial, the airship hub, 1-1 and 1-2, and every level's start
 on the desktop build). Brief dips happen when a new area's art loads.
 

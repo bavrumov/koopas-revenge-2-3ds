@@ -507,6 +507,8 @@ bool state_load(const char *name, int32_t *extra0, int32_t *extra1)
         c->script_moved = get8(&r) != 0;
         c->xscale = getd(&r); c->yscale = getd(&r); c->rotation = getd(&r);
         c->have_cached = get8(&r) != 0;
+        if (c->have_cached)
+            clip_skew_from_matrix(c); /* not saved: it follows from the matrix */
         c->frame = (int)get32(&r);
         c->nframes = (int)get32(&r);
         c->playing = get8(&r) != 0;

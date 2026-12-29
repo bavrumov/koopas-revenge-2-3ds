@@ -1120,6 +1120,7 @@ Clip *clip_duplicate(Clip *c, Str *name, int32_t depth, Obj *init)
     k->xscale = c->xscale;
     k->yscale = c->yscale;
     k->rotation = c->rotation;
+    k->skew = c->skew;
     k->have_cached = c->have_cached;
     /* clip events carry over; variables do not */
     set_events(k, c->ev_first, c->ev_count);
@@ -1417,22 +1418,32 @@ static void cache_transform(Clip *c)
     if (c->have_cached)
         return;
     FlMatrix *m = &c->m;
+    /* as Flash: both scales positive, and each axis its own angle, so a
+     * mirrored placement (a = -1, d = 1) is rotation 180 with the y axis at 0.
+     * Setting _xscale/_yscale to 100 then keeps the mirror (A Koopa's Revenge
+     * 2's 1-6 boss sets both every frame on mirrored parts) */
     c->xscale = sqrt(m->a * m->a + m->b * m->b) * 100.0;
     c->yscale = sqrt(m->c * m->c + m->d * m->d) * 100.0;
-    if (m->a * m->d - m->b * m->c < 0)
-        c->yscale = -c->yscale;
     c->rotation = atan2(m->b, m->a) * 180.0 / M_PI;
+    c->skew = atan2(-m->c, m->d) * 180.0 / M_PI;
     c->have_cached = true;
+}
+
+void clip_skew_from_matrix(Clip *c)
+{
+    /* the y axis's angle that rebuild_matrix needs for this matrix and yscale */
+    double ys = c->yscale / 100.0;
+    c->skew = ys != 0 ? atan2(-c->m.c / ys, c->m.d / ys) * 180.0 / M_PI : c->rotation;
 }
 
 static void rebuild_matrix(Clip *c)
 {
-    double r = c->rotation * M_PI / 180.0;
+    double r = c->rotation * M_PI / 180.0, k = c->skew * M_PI / 180.0;
     double xs = c->xscale / 100.0, ys = c->yscale / 100.0;
     c->m.a = (float)(xs * cos(r));
     c->m.b = (float)(xs * sin(r));
-    c->m.c = (float)(-ys * sin(r));
-    c->m.d = (float)(ys * cos(r));
+    c->m.c = (float)(-ys * sin(k));
+    c->m.d = (float)(ys * cos(k));
     clip_bounds_stale(c->parent);
 }
 
@@ -1526,7 +1537,7 @@ void clip_set_prop(Clip *c, int prop, Value v)
     case 3: if (!isnan(n)) { cache_transform(c); c->yscale = n; rebuild_matrix(c); c->script_moved = true; } break;
     case 6: if (!isnan(n)) c->cx.mul[3] = (int16_t)(n * 256.0 / 100.0); break;
     case 7: c->visible = to_bool(v); break;
-    case 10: if (!isnan(n)) { cache_transform(c); c->rotation = fmod(n, 360.0); if (c->rotation > 180) c->rotation -= 360; if (c->rotation < -180) c->rotation += 360; rebuild_matrix(c); c->script_moved = true; } break;
+    case 10: if (!isnan(n)) { cache_transform(c); double r = fmod(n, 360.0); if (r > 180) r -= 360; if (r < -180) r += 360; c->skew += r - c->rotation; c->rotation = r; rebuild_matrix(c); c->script_moved = true; } break;
     case 13: clip_rename(c, str_c(to_str(v)->s)); break;
     case 8:
     case 9: {

@@ -390,6 +390,7 @@ struct Clip {
     Str *text;
     Clip *grave_next;   /* removed clips wait here until the tick ends */
     double xscale, yscale, rotation;   /* cached, as Flash keeps them */
+    double skew;                       /* the y axis's own angle (Flash's yrotation): a mirror lives here */
     uint8_t keep_size_[8];  /* the 3DS size stays 176 (savestates check it) */
 };
 
@@ -422,6 +423,7 @@ const FlRect *clip_shape_rect(Clip *c);
 int clip_find_label(Clip *c, Str *label);   /* 0 = none */
 bool clip_hittest(Clip *a, Clip *b);
 bool clip_world_bounds(Clip *c, float b[4]);
+void clip_skew_from_matrix(Clip *c);
 bool clip_hittest_point(Clip *c, float x, float y, bool shape);
 void clip_global_matrix(Clip *c, FlMatrix *out);
 bool clip_bounds(Clip *c, const FlMatrix *m, float *x0, float *y0, float *x1, float *y1);
