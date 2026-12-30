@@ -423,6 +423,93 @@ static void n7091(Vm *vm)
 }
 
 /* ------------------------------------------------------------------
+ * s7096: a bubble (sprite 7592, depth 1, enterFrame), 55 of them in the
+ * underwater levels: rises by 1.4*Math.exp(scale/100), keeps up with the
+ * level's scrolling (slower the smaller it is), wraps at 400 px up and 550
+ * across, and is made anew (newflake) when it leaves the top. Every read,
+ * write and call is the script's, in its order, but for what nothing in
+ * between can change: _root.level, read once (again after newflake), and
+ * Math.exp(scale/100), when it is the builtin, worked out once (again after
+ * newflake, which picks a new scale). They are only scenery: as with the
+ * rain, one in four (the same fixed hash) is kept hidden and still. */
+static bool math_is_builtin(Vm *vm, int name, Value *math)
+{
+    Value o = gv(vm, 34); /* Math */
+    if (o.t != V_OBJ || o.u.o->kind != OBJ_MATH)
+        return false;
+    for (Obj *p = o.u.o; p; p = p->proto) {
+        if (props_get(&p->props, S(name))) /* a script's own Math.name */
+            return false;
+        if (p->proto == p)
+            break;
+    }
+    *math = o;
+    return true;
+}
+
+/* Math.exp(scale/100, 2), as the script calls it */
+static double bubble_exp(Vm *vm, bool builtin, Value math)
+{
+    Value args[2] = {v_num(to_num(gv(vm, 756)) / 100), v_num(2)}; /* scale */
+    if (builtin) {
+        bool handled = false;
+        return to_num(builtin_call(S(2221)->bid, math, 2, args, &handled));
+    }
+    vm->stack[vm->sp++] = args[1];
+    vm->stack[vm->sp++] = args[0];
+    vm_callmethod_ngs(vm, 2, 34, 2221); /* Math.exp */
+    return to_num(vm->stack[--vm->sp]);
+}
+
+static void n7096(Vm *vm)
+{
+    Clip *self = vm->target;
+    if (self && drop_skipped(self)) { /* one bubble in four stays hidden and still, as the rain */
+        clip_set_prop(self, 7, v_bool(false)); /* _visible */
+        return;
+    }
+    Value math = v_undef();
+    bool builtin = math_is_builtin(vm, 2221, &math);
+    Value par = gv(vm, 585);
+    Value root = gv(vm, 32);
+    Value py = gm(par, 167);
+    double e = bubble_exp(vm, builtin, math);
+    sm(par, 167, v_num(to_num(py) - e * 1.4)); /* _y -= exp*1.4 */
+    py = gm(par, 167);
+    Value level = gm(root, 184); /* _root.level: only a call could change it */
+    double d = to_num(gm(level, 167)) - to_num(gv(vm, 2228)); /* level._y - oldlevely */
+    if (!builtin) /* the builtin's answer is the same: scale is unchanged */
+        e = bubble_exp(vm, builtin, math);
+    sm(par, 167, vm_add2(py, v_num(d * e / 2)));
+    bool called = !builtin;
+    if (lt(gm(par, 167), v_num(-400))) {
+        sm(par, 167, v_num(0));
+        vm_callfunc_ns(vm, 0, 2224); /* newflake() */
+        vm->sp--;
+        par = gv(vm, 585);
+        root = gv(vm, 32);
+        level = gm(root, 184);
+        called = true;
+    } else if (lt(v_num(0), gm(par, 167))) {
+        sm(par, 167, v_num(to_num(gm(par, 167)) - 400));
+    }
+    Value basex = gv(vm, 2226);
+    double lx = to_num(gm(level, 171));
+    if (called) /* newflake picks a new scale */
+        e = bubble_exp(vm, builtin, math);
+    sm(par, 171, vm_add2(basex, v_num(lx * e / 2))); /* basex + level._x*exp/2 */
+    Value hx = gm(par, 171);
+    sv(vm, 620, hx);                                                    /* holdx = _parent._x */
+    if (to_bool(gm(level, 1614)) && lt(gv(vm, 620), v_num(-500)))       /* level.bubblecut && holdx < -500 */
+        sm(par, 397, v_num(0));                                         /* _alpha = 0 */
+    while (lt(v_num(550), gm(par, 171)))
+        sm(par, 171, v_num(to_num(gm(par, 171)) - 550));
+    while (lt(gm(par, 171), v_num(-0.0)))
+        sm(par, 171, vm_add2(gm(par, 171), v_num(550)));
+    sv(vm, 2228, gm(level, 167)); /* oldlevely = _root.level._y */
+}
+
+/* ------------------------------------------------------------------
  * The blocks' enemy(e) calls (fast_gen.c): a block calls enemy() for each
  * of 15 enemy slots every frame, and most calls do nothing: the enemy isn't
  * there, or is far away. When the function is still the one the block made
@@ -554,6 +641,7 @@ static const struct {
     {607, "bounce"}, {608, "fireball1"}, {609, "thrown"}, {611, "fireball2"}, {683, "touch"}, {706, "ymax"},
     {707, "origx"}, {708, "origy"}, {949, "stepping"}, {952, "pull"}, {1159, "nocull"}, {1435, "x"},
     {1471, "fallready"}, {2220, "scrollscale"}, {2222, "xoffset"}, {2223, "delay"}, {2224, "newflake"},
+    {756, "scale"}, {2221, "exp"}, {2226, "basex"}, {2228, "oldlevely"}, {620, "holdx"}, {1614, "bubblecut"}, {397, "_alpha"},
 };
 
 /* whether sprite `ch`'s first frame places a clip at `depth` whose events
@@ -633,6 +721,10 @@ void fast_scripts_init(void)
         vm_set_native(7091, n7091);
     else
         plat_log("fast scripts: s7091 not where expected");
+    if (placed_with(7592, 1, 7094, 7096))
+        vm_set_native(7096, n7096);
+    else
+        plat_log("fast scripts: s7096 not where expected");
     if (placed_with(4457, 5, 3412, 3414))
         vm_set_native(3414, n3414);
     else
