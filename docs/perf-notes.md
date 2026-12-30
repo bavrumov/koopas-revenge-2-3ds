@@ -185,6 +185,26 @@ Save states keep their format: the skew follows from the saved matrix.
 A/B scenes same; in 248 level runs, one frame at a level's start differs in
 19 (rounding, and the koopa's turn pose in 3-4 now matching the next frame).
 
+## 3-1's bubbles (1.0.5)
+
+3-1 (Razor Reef) ran at 25-27 fps in its second half on an Old 3DS: 35-40
+ms a frame against the 33 ms budget. Two scripts led: s7096, the bubble
+(sprite 7592), 55 of them, 5.2 ms; and the 45 blocks' s209, 5-7 ms.
+`n7096` does the bubble's reads, writes and calls in the script's order,
+reading `_root.level` once (again after `newflake`) and working out
+`Math.exp(scale/100)` once when Math.exp is the builtin (again after
+`newflake`, which picks a new scale): 5.2 -> 3.0 ms. Then one bubble in four
+is kept hidden and still, as the rain (`drop_skipped`, approved after a
+play test): 2.0 ms. The stretch now runs at 28-30 (the frame 33-35 ms:
+scripts ~16 ms, the level's update ~7 ms, the top screen ~10.5 ms).
+
+Testing: per-frame draw hashes against `KOOPA_NONATIVE=1` from a device
+save state in the second half (6 input sequences, `KOOPA_RAINALL=1` to
+keep every bubble) and from the level's start: all the same.
+
+Not done: s209's 15 enemy checks a block (675 a frame here), and the
+update of the level's ~2,200 clips.
+
 ## Open items
 
 - Single frames with 65-106 ms of scripts every ~20 s in levels (hw7
