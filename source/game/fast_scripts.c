@@ -510,6 +510,78 @@ static void n7096(Vm *vm)
 }
 
 /* ------------------------------------------------------------------
+ * s7108: a snowflake (sprite 7600, depth 1, enterFrame), in the snow
+ * levels: its own _xscale swings between 90 and -90 (the flake turning),
+ * it spins by plusrot, falls by Math.exp(scale/100), keeps up with the
+ * level sideways, wraps at 550 across, and is made anew (newflake) below
+ * 400. The script's reads, writes and calls in its order, but for what
+ * nothing in between can change, as in n7096; and one flake in four is kept
+ * hidden and still, as the rain. */
+static void n7108(Vm *vm)
+{
+    Clip *self = vm->target;
+    if (self && drop_skipped(self)) {
+        clip_set_prop(self, 7, v_bool(false)); /* _visible */
+        return;
+    }
+    Value v;
+    if (to_bool(gv(vm, 2227))) { /* scaleout: _xscale += plusscale until 90 */
+        v = v_undef();
+        if (self)
+            clip_get_prop(self, 2, &v);
+        v = vm_add2(v, gv(vm, 2225));
+        if (self)
+            clip_set_prop(self, 2, v);
+        v = v_undef();
+        if (self)
+            clip_get_prop(self, 2, &v);
+        if (!lt(v, v_num(90)))
+            sv(vm, 2227, v_bool(false));
+    } else { /* _xscale -= plusscale until -90 */
+        v = v_undef();
+        if (self)
+            clip_get_prop(self, 2, &v);
+        v = sub(v, gv(vm, 2225));
+        if (self)
+            clip_set_prop(self, 2, v);
+        v = v_undef();
+        if (self)
+            clip_get_prop(self, 2, &v);
+        if (!lt(v_num(-90), v))
+            sv(vm, 2227, v_bool(true));
+    }
+    v = v_undef();
+    if (self)
+        clip_get_prop(self, 10, &v);
+    v = vm_add2(v, gv(vm, 1419)); /* _rotation += plusrot */
+    if (self)
+        clip_set_prop(self, 10, v);
+    Value math = v_undef();
+    bool builtin = math_is_builtin(vm, 2221, &math);
+    Value par = gv(vm, 585);
+    Value py = gm(par, 167);
+    double e = bubble_exp(vm, builtin, math);
+    sm(par, 167, vm_add2(py, v_num(e))); /* _parent._y += exp */
+    bool called = !builtin;
+    if (lt(v_num(400), gm(par, 167))) {
+        sm(par, 167, v_num(0));
+        vm_callfunc_ns(vm, 0, 2224); /* newflake() */
+        vm->sp--;
+        par = gv(vm, 585);
+        called = true;
+    }
+    Value basex = gv(vm, 2226);
+    double lx = to_num(gm(gm(gv(vm, 32), 184), 171)); /* _root.level._x */
+    if (called) /* newflake picks a new scale */
+        e = bubble_exp(vm, builtin, math);
+    sm(par, 171, vm_add2(basex, v_num(lx * e / 2))); /* basex + level._x*exp/2 */
+    while (lt(v_num(550), gm(par, 171)))
+        sm(par, 171, v_num(to_num(gm(par, 171)) - 550));
+    while (lt(gm(par, 171), v_num(-0.0)))
+        sm(par, 171, vm_add2(gm(par, 171), v_num(550)));
+}
+
+/* ------------------------------------------------------------------
  * The blocks' enemy(e) calls (fast_gen.c): a block calls enemy() for each
  * of 15 enemy slots every frame, and most calls do nothing: the enemy isn't
  * there, or is far away. When the function is still the one the block made
@@ -572,8 +644,9 @@ static bool enemy_noop(Vm *vm, int script, Value e)
     if (base != t || base->gen != f->u.o->u.fn.base_gen)
         return false;
     Value reg2 = t->parent ? v_clip(t->parent) : v_undef();  /* reg2: _parent */
-    if (script == 208) {
-        /* Math.abs(reg2._x - e._x) < reg2._xscale*0.15 + 60 && (the same in y) */
+    if (script == 208 || script == 3332) {
+        /* Math.abs(reg2._x - e._x) < reg2._xscale*0.15 + 60 && (the same in y);
+         * s3332, the ice block's enemy(), is s208 without its last step */
         Value math;
         if (!math_abs_is_builtin(vm, &math))
             return false;
@@ -642,6 +715,7 @@ static const struct {
     {707, "origx"}, {708, "origy"}, {949, "stepping"}, {952, "pull"}, {1159, "nocull"}, {1435, "x"},
     {1471, "fallready"}, {2220, "scrollscale"}, {2222, "xoffset"}, {2223, "delay"}, {2224, "newflake"},
     {756, "scale"}, {2221, "exp"}, {2226, "basex"}, {2228, "oldlevely"}, {620, "holdx"}, {1614, "bubblecut"}, {397, "_alpha"},
+    {2225, "plusscale"}, {2227, "scaleout"}, {1419, "plusrot"},
 };
 
 /* whether sprite `ch`'s first frame places a clip at `depth` whose events
@@ -712,11 +786,15 @@ void fast_scripts_init(void)
     /* the blocks (sprites 22 and 50) and the enemy() each defines */
     bool blocks = placed_with(22, 1, 207, 209) && placed_with(50, 1, 217, 219) && is_func_body(208, 583) &&
                   is_func_body(218, 583);
-    if (blocks)
-        for (int i = 0; i < g_nfg; i++)
-            vm_set_native(g_fg[i].script, g_fg[i].fn);
-    else
+    /* and the ice block (sprite 4387) */
+    bool ice = placed_with(4387, 1, 3331, 3333) && is_func_body(3332, 583);
+    if (!blocks)
         plat_log("fast scripts: the blocks' scripts are not where expected");
+    if (!ice)
+        plat_log("fast scripts: the ice block's scripts are not where expected");
+    for (int i = 0; i < g_nfg; i++)
+        if (g_fg[i].script >= 3332 ? ice : blocks)
+            vm_set_native(g_fg[i].script, g_fg[i].fn);
     if (placed_with(7587, 1, 7089, 7091))
         vm_set_native(7091, n7091);
     else
@@ -725,6 +803,10 @@ void fast_scripts_init(void)
         vm_set_native(7096, n7096);
     else
         plat_log("fast scripts: s7096 not where expected");
+    if (placed_with(7600, 1, 7106, 7108))
+        vm_set_native(7108, n7108);
+    else
+        plat_log("fast scripts: s7108 not where expected");
     if (placed_with(4457, 5, 3412, 3414))
         vm_set_native(3414, n3414);
     else

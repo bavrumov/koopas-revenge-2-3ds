@@ -205,6 +205,27 @@ keep every bubble) and from the level's start: all the same.
 Not done: s209's 15 enemy checks a block (675 a frame here), and the
 update of the level's ~2,200 clips.
 
+## 4-3's snow and ice blocks (1.0.6)
+
+4-3 (Snow Day) ran at 25-27 fps in places: 35-39 ms a frame. The snow,
+s7108 (sprite 7600, 55 flakes: its own _xscale swings between 90 and -90,
+it spins, falls and follows the level), took 4.2-4.9 ms; the ice blocks,
+s3333 (sprite 4387, 33 of them), 3-7.6 ms. `n7108` is the flake as `n7096`
+is the bubble, with one flake in four hidden and still: 2.0-2.3 ms. s3333
+is s209's shape and its enemy(), s3332, is s208 without its last step (the
+`ismini` wall), the same first test; so fastgen.py now also makes s3332 and
+s3333, and `fg_enemy` skips s3332's calls as s208's (registered only if
+sprite 4387 and function `enemy` are where expected): 2.4-3.9 ms. 4-3 now
+runs at 29.3-30.5 throughout on an Old 3DS.
+
+The game has three weather effects, all native now: rain (sprite 7587,
+1-5), bubbles (7592, 3-1) and snow (7600, the snow levels); `newflake` is
+their shared function name.
+
+Testing: draw hashes against `KOOPA_NONATIVE=1` (`KOOPA_RAINALL=1`) from the
+level's start and a device save state: all the same; `KOOPA_FGCHECK=1`: 0 of
+53,117 skipped enemy() calls did anything.
+
 ## Open items
 
 - Single frames with 65-106 ms of scripts every ~20 s in levels (hw7
