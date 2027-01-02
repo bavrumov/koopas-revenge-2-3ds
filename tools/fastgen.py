@@ -20,14 +20,14 @@ import re
 import sys
 import hashlib
 
-SCRIPTS = [208, 209, 218, 219]  # the two kinds of block, and their enemy()
+SCRIPTS = [208, 209, 218, 219, 3332, 3333]  # the three kinds of block, and their enemy()
 # a block's enemy(e) calls: the script of the function its clip defines (it
 # is checked at run time), for fast_scripts.c's fg_enemy
-ENEMY_OF = {209: 208, 219: 218}
+ENEMY_OF = {209: 208, 219: 218, 3333: 3332}
 ENEMY_FN = 583  # the string "enemy"
 # copies that tell fg_enemy's check they got past their first test: which
 # `if` of theirs decides it (s208's first is the && inside it)
-FIRST_TEST = {208: 2, 218: 1}
+FIRST_TEST = {208: 2, 218: 1, 3332: 2}
 
 # ops that read or compute but change nothing a later read could see
 PURE = {
